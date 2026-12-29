@@ -1,0 +1,621 @@
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+using Yuc.CodeGen;
+using Yuc.Ir;
+using Yuc.Preview;
+using Yuc.Projects;
+using Yuc.Semantics;
+
+namespace Yuc;
+
+public sealed class ParsedArgs {
+    public HashSet<string> Flags = new(StringComparer.Ordinal);
+    public Dictionary<string, string> Options = new(StringComparer.Ordinal);
+    public List<string> Positional = new();
+}
+
+public static class Cli {
+    private static readonly HashSet<string> OptionNames = new(StringComparer.Ordinal) {
+        "out", "root", "metadata", "depfile", "port", "css", "host",
+        "output", "libs-dir", "repo", "ref", "framework-dir"
+    };
+
+    public static ParsedArgs ParseArgs(string[] argv)
+    {
+        var result = new ParsedArgs();
+        for (var i = 0; i < argv.Length; i++) {
+            string arg = argv[i];
+            if (arg == "--") {
+                for (int j = i + 1; j < argv.Length; j++) {
+                    result.Positional.Add(argv[j]);
+                }
+
+                break;
+            }
+
+            if (arg.StartsWith("--", StringComparison.Ordinal)) {
+                int eq = arg.IndexOf('=');
+                string name;
+                if (eq > 0) {
+                    name = arg.Substring(2, eq - 2);
+                    result.Options[name] = arg.Substring(eq + 1);
+                } else {
+                    name = arg.Substring(2);
+                    if (OptionNames.Contains(name)) {
+                        if (i + 1 >= argv.Length) {
+                            throw new InvalidOperationException($"选项 --{name} 缺少参数");
+                        }
+
+                        result.Options[name] = argv[++i];
+                    } else {
+                        result.Flags.Add(name);
+                    }
+                }
+            } else if (arg == "-h") {
+                result.Flags.Add("help");
+            } else if (arg == "-o") {
+                if (i + 1 >= argv.Length) {
+                    throw new InvalidOperationException("选项 -o 缺少参数");
+                }
+
+                result.Options["out"] = argv[++i];
+            } else {
+                result.Positional.Add(arg);
+            }
+        }
+
+        return result;
+    }
+
+    public static string Usage()
+    {
+        return """
+               用法：
+                 yuc check <file.vue...> [--root dir] [--metadata file] [--shorthand]
+                 yuc types --out <dir> [--metadata file]
+                 yuc build <file.vue...> --out <dir> [--root dir] [--single] [--depfile file]
+                 yuc ir <file.vue...> [--out file.json] [--root dir]
+                 yuc plan <file.vue...> --out <dir> [--root dir]
+                 yuc watch <file.vue...> [--preview] [--out dir] [--root dir] [--port n]
+                 yuc create <name> [--output dir] [--libs-dir dir] [--repo url-or-path] [--ref tag-or-commit]
+
+               说明：
+                 check       校验单文件组件、导入组件与样式，失败时返回非零状态；--shorthand 仅启用 void 函数声明写法
+                 types       生成 yuri-ui.d.ts、web-types.json 和业务模块声明
+                 build       生成 C++23 模块（.cppm）和 manifest.json；内容未变时保留文件时间戳
+                 ir          输出经过校验的共享 UI IR（JSON），供预览器读取
+                 plan        以 JSON 输出生成文件与依赖，供 CMake 配置阶段使用
+                 watch       监听源文件变化并增量重建；--preview 时连接或启动 yuri-ui-preview
+                 create      从框架仓库或本地工作目录创建可构建的新项目（本地 --repo 目录直接复制工作区）
+               """;
+    }
+
+    public static async Task<int> RunAsync(string[] argv, TextWriter? stdout = null, TextWriter? stderr = null)
+    {
+        stdout ??= Console.Out;
+        stderr ??= Console.Error;
+        try {
+            if (argv.Length == 0 || argv[0] == "--help" || argv[0] == "-h") {
+                stdout.WriteLine(Usage());
+                return argv.Length == 0 ? 1 : 0;
+            }
+
+            string command = argv[0];
+            var args = ParseArgs(argv.Skip(1).ToArray());
+            if (args.Flags.Contains("help")) {
+                stdout.WriteLine(Usage());
+                return 0;
+            }
+
+            switch (command) {
+                case "check":
+                    return CommandCheck(args, stdout, stderr);
+                case "types":
+                    return CommandTypes(args, stdout, stderr);
+                case "build":
+                    return CommandBuild(args, stdout, stderr);
+                case "ir":
+                    return CommandIr(args, stdout, stderr);
+                case "plan":
+                    return CommandPlan(args, stdout, stderr);
+                case "watch":
+                    return await WatchCommand.RunAsync(args, stdout, stderr);
+                case "create":
+                    return await NewProjectCommand.RunAsync(args, stdout, stderr, false);
+                case "new":
+                    return await NewProjectCommand.RunAsync(args, stdout, stderr, true);
+                default:
+                    stderr.WriteLine($"未知命令 \"{command}\"");
+                    stderr.WriteLine(Usage());
+                    return 1;
+            }
+        } catch (Exception ex) {
+            stderr.WriteLine($"yuc 错误：{ex.Message}");
+            return 1;
+        }
+    }
+
+    public static void PrintDiagnostics(IEnumerable<Diagnostic> diagnostics, TextWriter stderr)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var diag in diagnostics) {
+            var key = $"{diag.File}:{diag.Line}:{diag.Column}:{diag.Code}:{diag.Message}";
+            if (!seen.Add(key)) {
+                continue;
+            }
+
+            stderr.WriteLine($"{diag.File}:{diag.Line}:{diag.Column}: {diag.Severity} [{diag.Code}]: {diag.Message}");
+            if (!string.IsNullOrEmpty(diag.Suggestion)) {
+                stderr.WriteLine($"  提示：{diag.Suggestion}");
+            }
+        }
+    }
+
+    public static string ResolveRoot(ParsedArgs args)
+    {
+        return args.Options.TryGetValue("root", out string? root)
+            ? Path.GetFullPath(root)
+            : Environment.CurrentDirectory;
+    }
+
+    public static List<string> ResolveFiles(ParsedArgs args)
+    {
+        if (args.Positional.Count == 0) {
+            var config = ProjectConfig.TryLoadFromDirectory(Environment.CurrentDirectory);
+            if (config is not null && File.Exists(config.EntryPath)) {
+                return [config.EntryPath];
+            }
+
+            throw new InvalidOperationException("缺少 .vue 文件参数");
+        }
+
+        return args.Positional.Select(p => Path.GetFullPath(p)).ToList();
+    }
+
+    public static string? ProjectRootForMetadata()
+    {
+        return ProjectConfig.FindProjectRoot(Environment.CurrentDirectory);
+    }
+
+    public static Metadata LoadMetadataFor(ParsedArgs args, string? cwd = null)
+    {
+        cwd ??= Environment.CurrentDirectory;
+        args.Options.TryGetValue("metadata", out string? explicitPath);
+        string? projectRoot = ProjectConfig.FindProjectRoot(cwd);
+        return MetadataLoader.Load(explicitPath, cwd, projectRoot);
+    }
+
+    public static string ResolveMetadataPathFor(ParsedArgs args, string? cwd = null)
+    {
+        cwd ??= Environment.CurrentDirectory;
+        args.Options.TryGetValue("metadata", out string? explicitPath);
+        string? projectRoot = ProjectConfig.FindProjectRoot(cwd);
+        return MetadataLoader.ResolveMetadataPath(explicitPath, cwd, projectRoot);
+    }
+
+    public static bool WriteIfChanged(string file, string content)
+    {
+        if (File.Exists(file) && File.ReadAllText(file) == content) {
+            return false;
+        }
+
+        string? dir = Path.GetDirectoryName(file);
+        if (!string.IsNullOrEmpty(dir)) {
+            Directory.CreateDirectory(dir);
+        }
+
+        File.WriteAllText(file, content, new UTF8Encoding(false));
+        return true;
+    }
+
+    public static string OutputFor(string rootOut, string id)
+    {
+        string rel = Regex.Replace(id, @"\.vue$", ".cppm", RegexOptions.IgnoreCase);
+        return Path.GetFullPath(Path.Combine(rootOut, rel.Replace('/', Path.DirectorySeparatorChar)));
+    }
+
+    private static int CommandCheck(ParsedArgs args, TextWriter stdout, TextWriter stderr)
+    {
+        string root = ResolveRoot(args);
+        var files = ResolveFiles(args);
+        var meta = LoadMetadataFor(args);
+        var compiler = new Compiler(new CompilerOptions {
+            Root = root,
+            Metadata = meta,
+            BuildNumber = 1,
+            Shorthand = args.Flags.Contains("shorthand")
+        });
+
+        foreach (string file in files) {
+            compiler.CompileEntry(file);
+        }
+
+        PrintDiagnostics(compiler.Diagnostics, stderr);
+        return compiler.Diagnostics.Any(d => d.Severity == "error") ? 1 : 0;
+    }
+
+    private static int CommandTypes(ParsedArgs args, TextWriter stdout, TextWriter stderr)
+    {
+        string cwd = Environment.CurrentDirectory;
+        string outDir =
+            Path.GetFullPath(args.Options.TryGetValue("out", out string? outValue) ? outValue : "generated/types", cwd);
+
+        var meta = LoadMetadataFor(args);
+        // 有 yuc.json 的应用项目只刷新业务模块声明；UI 库自身生成完整的 yuri-ui.d.ts 与 web-types.json
+        bool libraryMode = ProjectConfig.FindProjectRoot(cwd) is null;
+        string? webTypesPath = libraryMode ? Path.Combine(cwd, "web-types.json") : null;
+        string? modulesOutDir = libraryMode ? Path.Combine(cwd, "generated", "types") : null;
+        var files = TypesGenerator.GenerateTypes(meta, outDir, libraryMode, webTypesPath, modulesOutDir);
+        stdout.WriteLine($"已生成类型声明：{Compiler.ToPosixPath(outDir)}");
+        foreach (string file in files) {
+            stdout.WriteLine($"  {Compiler.ToPosixPath(Path.GetRelativePath(cwd, file))}");
+        }
+
+        TypesTsconfigSupport.EnsureProjectTsconfig(cwd, stdout, stderr);
+        return 0;
+    }
+
+    private static int CommandBuild(ParsedArgs args, TextWriter stdout, TextWriter stderr)
+    {
+        string cwd = Environment.CurrentDirectory;
+        string root = ResolveRoot(args);
+        var files = ResolveFiles(args);
+        string outDir =
+            Path.GetFullPath(args.Options.TryGetValue("out", out string? outValue) ? outValue : "build/generated", cwd);
+
+        var meta = LoadMetadataFor(args);
+        var compiler = new Compiler(new CompilerOptions {
+            Root = root,
+            Metadata = meta,
+            BuildNumber = 1,
+            Shorthand = args.Flags.Contains("shorthand")
+        });
+
+        foreach (string file in files) {
+            compiler.CompileFile(file);
+        }
+
+        PrintDiagnostics(compiler.Diagnostics, stderr);
+        if (compiler.Diagnostics.Any(d => d.Severity == "error")) {
+            return 1;
+        }
+
+        var allBlocks = compiler.GetAllBlocks();
+        var entryBlocks = files
+            .Select(f => compiler.GetBlock(f))
+            .Where(b => b is not null)
+            .Cast<IrBlock>()
+            .ToList();
+
+        bool single = args.Flags.Contains("single");
+        var emitBlocks = single ? entryBlocks : allBlocks;
+        var emittedOutputs = new List<string>();
+        var modules = new JsonArray();
+        foreach (var block in emitBlocks) {
+            string output = OutputFor(outDir, block.Id);
+            string content = CppGenerator.GenerateModule(block, meta);
+            WriteIfChanged(output, content);
+            emittedOutputs.Add(output);
+            IrJson.AddNode(modules, new JsonObject {
+                ["id"] = block.Id,
+                ["file"] = block.SourceFile,
+                ["output"] = output,
+                ["moduleName"] = block.ModuleName,
+                ["namespace"] = block.Namespace,
+                ["className"] = block.ClassName,
+                ["imports"] = new JsonArray(block.Imports.Select(i => (JsonNode?)JsonValue.Create(i)).ToArray())
+            });
+        }
+
+        var manifest = new JsonObject {
+            ["formatVersion"] = 1,
+            ["root"] = entryBlocks.Count > 0 ? entryBlocks[0].Id : "",
+            ["modules"] = modules
+        };
+
+        WriteIfChanged(Path.Combine(outDir, "manifest.json"), IrJson.ToPretty(manifest));
+
+        if (args.Options.TryGetValue("depfile", out string? depfile) && !string.IsNullOrEmpty(depfile)) {
+            var deps = new List<string>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var block in allBlocks) {
+                if (seen.Add(block.SourceFile)) {
+                    deps.Add(block.SourceFile);
+                }
+            }
+
+            string metadataFile = ResolveMetadataPathFor(args, cwd);
+            if (seen.Add(metadataFile)) {
+                deps.Add(metadataFile);
+            }
+
+            string escapedOutputs = string.Join(" ", emittedOutputs.Select(EscapeDep));
+            string escapedDeps = string.Join(" ", deps.Select(EscapeDep));
+            var line = $"{escapedOutputs}: {escapedDeps}\n";
+            WriteIfChanged(Path.GetFullPath(depfile, cwd), line);
+        }
+
+        stdout.WriteLine($"生成 {emitBlocks.Count} 个模块到 {Compiler.ToPosixPath(outDir)}");
+        return 0;
+    }
+
+    private static string EscapeDep(string text)
+    {
+        return Regex.Replace(text, @"([ #\\])", m => "\\" + m.Groups[1].Value);
+    }
+
+    public static CompileAllResult CompileAll(
+        List<string> files,
+        string root,
+        Metadata meta,
+        int buildNumber,
+        bool shorthand,
+        TextWriter? stderr = null
+    )
+    {
+        var compiler = new Compiler(new CompilerOptions {
+            Root = root,
+            Metadata = meta,
+            BuildNumber = buildNumber,
+            Shorthand = shorthand
+        });
+
+        foreach (string file in files) {
+            compiler.CompileEntry(file);
+        }
+
+        var allLoaded = new Dictionary<string, IrBlock>(StringComparer.Ordinal);
+        foreach (var block in compiler.GetAllBlocks()) {
+            allLoaded[block.Id] = block;
+        }
+
+        var rootBlock = allLoaded.Values.FirstOrDefault();
+        foreach (string file in files) {
+            var block = compiler.GetBlock(file);
+            if (block is not null) {
+                rootBlock = block;
+                break;
+            }
+        }
+
+        var ir = new UIIR {
+            FormatVersion = 1,
+            Build = buildNumber,
+            Root = rootBlock?.Id ?? "",
+            Blocks = allLoaded
+        };
+
+        return new CompileAllResult { Compiler = compiler, Ir = ir };
+    }
+
+    private static int CommandIr(ParsedArgs args, TextWriter stdout, TextWriter stderr)
+    {
+        string cwd = Environment.CurrentDirectory;
+        string root = ResolveRoot(args);
+        var files = ResolveFiles(args);
+        var meta = LoadMetadataFor(args);
+        var result = CompileAll(files, root, meta, 1, args.Flags.Contains("shorthand"), stderr);
+        PrintDiagnostics(result.Compiler.Diagnostics, stderr);
+        if (result.Compiler.Diagnostics.Any(d => d.Severity == "error")) {
+            return 1;
+        }
+
+        string text = IrJson.ToPretty(IrJson.SerializeIr(result.Ir));
+        string? outOption = args.Options.TryGetValue("out", out string? outValue) ? outValue : null;
+        if (string.IsNullOrEmpty(outOption) || outOption == "-") {
+            stdout.Write(text);
+        } else {
+            string file = Path.GetFullPath(outOption, cwd);
+            WriteIfChanged(file, text);
+            stdout.WriteLine($"已写入 UI IR：{Compiler.ToPosixPath(file)}");
+        }
+
+        return 0;
+    }
+
+    private static List<string> CollectTransitiveDeps(Dictionary<string, IrBlock> blocks, string rootId)
+    {
+        var output = new List<string>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+
+        void Visit(string id)
+        {
+            if (!blocks.TryGetValue(id, out var block)) {
+                return;
+            }
+
+            foreach (string dep in block.Imports) {
+                if (!blocks.TryGetValue(dep, out var child)) {
+                    continue;
+                }
+
+                if (!seen.Contains(child.SourceFile)) {
+                    seen.Add(child.SourceFile);
+                    output.Add(child.SourceFile);
+                    Visit(dep);
+                }
+            }
+        }
+
+        Visit(rootId);
+        return output;
+    }
+
+    private static int CommandPlan(ParsedArgs args, TextWriter stdout, TextWriter stderr)
+    {
+        string cwd = Environment.CurrentDirectory;
+        string root = ResolveRoot(args);
+        var files = ResolveFiles(args);
+        string outDir =
+            Path.GetFullPath(args.Options.TryGetValue("out", out string? outValue) ? outValue : "build/generated", cwd);
+
+        var meta = LoadMetadataFor(args);
+        var compiler = new Compiler(new CompilerOptions {
+            Root = root,
+            Metadata = meta,
+            BuildNumber = 1,
+            Shorthand = args.Flags.Contains("shorthand")
+        });
+
+        foreach (string file in files) {
+            compiler.CompileFile(file);
+        }
+
+        PrintDiagnostics(compiler.Diagnostics, stderr);
+        if (compiler.Diagnostics.Any(d => d.Severity == "error")) {
+            return 1;
+        }
+
+        var allBlocks = new Dictionary<string, IrBlock>(StringComparer.Ordinal);
+        foreach (var block in compiler.GetAllBlocks()) {
+            allBlocks[block.Id] = block;
+        }
+
+        var modules = new JsonArray();
+        foreach (var block in allBlocks.Values) {
+            var importIds = new List<string>();
+            var importSeen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (string dep in block.Imports) {
+                if (importSeen.Add(dep)) {
+                    importIds.Add(dep);
+                }
+            }
+
+            var names = Compiler.ModuleNamesFor(block.Id);
+            modules.Add(IrJson.SerializePlanModule(
+                block.Id,
+                block.SourceFile,
+                OutputFor(outDir, block.Id),
+                names.ModuleName,
+                block.Namespace,
+                block.ClassName,
+                importIds,
+                CollectTransitiveDeps(allBlocks, block.Id)
+            ));
+        }
+
+        string metadataFile = ResolveMetadataPathFor(args, cwd);
+        var plan = new JsonObject {
+            ["formatVersion"] = 1,
+            ["root"] = root,
+            ["out"] = outDir,
+            ["metadata"] = metadataFile,
+            ["modules"] = modules
+        };
+
+        stdout.Write(IrJson.ToPretty(plan));
+        return 0;
+    }
+
+    public sealed class CompileAllResult {
+        public Compiler Compiler = null!;
+        public UIIR Ir = null!;
+    }
+}
+
+public static class TypesTsconfigSupport {
+    public static string DefaultTsconfig(bool frameworkRepo, string libsDir = "libs/yuri-ui")
+    {
+        libsDir = libsDir.Replace('\\', '/').Trim('/');
+        if (frameworkRepo) {
+            return """
+                   {
+                     "compilerOptions": {
+                       "composite": true,
+                       "target": "ESNext",
+                       "module": "ESNext",
+                       "moduleResolution": "Bundler",
+                       "strict": true,
+                       "noEmit": true,
+                       "paths": {
+                         "yuri-ui": ["./types/yuri-ui.d.ts"],
+                         "@app/*": ["./generated/types/app-*", "../../generated/types/app-*"]
+                       }
+                     },
+                     "include": [
+                       "types/**/*.d.ts",
+                       "examples/**/*.vue",
+                       "test/fixtures/**/*.vue"
+                     ]
+                   }
+                   """;
+        }
+
+        return $$"""
+                 {
+                   "extends": "./{{libsDir}}/tsconfig.json",
+                   "compilerOptions": {
+                     "composite": false,
+                     "noEmit": true
+                   },
+                   "include": [
+                     "src/**/*.vue",
+                     "generated/types/**/*.d.ts",
+                     "./{{libsDir}}/types/**/*.d.ts"
+                   ]
+                 }
+                 """;
+    }
+
+    public static void EnsureProjectTsconfig(string cwd, TextWriter stdout, TextWriter stderr)
+    {
+        string? projectRoot = ProjectConfig.FindProjectRoot(cwd);
+        if (projectRoot is null) {
+            // 框架仓库：tsconfig 缺失时生成库配置；存在时保留用户编辑
+            if (!File.Exists(Path.Combine(cwd, "tsconfig.json")) &&
+                File.Exists(Path.Combine(cwd, "metadata", "yuri-ui.json"))) {
+                Cli.WriteIfChanged(Path.Combine(cwd, "tsconfig.json"), DefaultTsconfig(true));
+                stdout.WriteLine($"已生成 tsconfig.json：{cwd}");
+            }
+
+            return;
+        }
+
+        var config = ProjectConfig.TryLoad(projectRoot);
+        string libsDir = config?.LibsDir ?? "libs/yuri-ui";
+        string configPath = Path.Combine(projectRoot, "tsconfig.json");
+        if (!File.Exists(configPath)) {
+            Cli.WriteIfChanged(configPath, DefaultTsconfig(false, libsDir));
+            stdout.WriteLine($"已生成 tsconfig.json：{projectRoot}");
+            return;
+        }
+
+        // 保留用户编辑过的配置，只提示路径差异
+        try {
+            var node = JsonNode.Parse(File.ReadAllText(configPath)) as JsonObject;
+            var compilerOptions = node?["compilerOptions"] as JsonObject;
+            var paths = compilerOptions?["paths"] as JsonObject;
+            var expectedYuri = $"./{libsDir}/types/yuri-ui.d.ts";
+            var expectedApp = "./generated/types/app-*";
+            var warnings = new List<string>();
+            var extendsValue = node?["extends"];
+            var expectedExtends = $"./{libsDir}/tsconfig.json";
+            var hasExtends = extendsValue is JsonValue ev && ev.TryGetValue<string>(out string? ext) &&
+                             ext.Replace('\\', '/') == expectedExtends;
+            if (paths is null && !hasExtends) {
+                warnings.Add($"缺少 extends \"{expectedExtends}\" 或 compilerOptions.paths");
+            }
+            if (paths is not null) {
+                if (paths["yuri-ui"] is not JsonArray yuriArray ||
+                    !yuriArray.Any(v =>
+                        v is JsonValue jv && jv.TryGetValue<string>(out string? value) && value == expectedYuri)) {
+                    warnings.Add($"yuri-ui 路径与预期 \"{expectedYuri}\" 不一致");
+                }
+
+                if (paths["@app/*"] is not JsonArray appArray ||
+                    !appArray.Any(v =>
+                        v is JsonValue jv && jv.TryGetValue<string>(out string? value) && value == expectedApp)) {
+                    warnings.Add($"@app/* 路径与预期 \"{expectedApp}\" 不一致");
+                }
+            }
+
+            foreach (string warning in warnings) {
+                stderr.WriteLine($"提示：tsconfig.json 与默认配置存在差异：{warning}");
+            }
+        } catch (JsonException ex) {
+            stderr.WriteLine($"提示：tsconfig.json 解析失败：{ex.Message}");
+        }
+    }
+}

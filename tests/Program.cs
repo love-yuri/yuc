@@ -1,0 +1,791 @@
+using System.Diagnostics;
+using System.Text;
+using System.Text.Json.Nodes;
+using Yuc;
+using Yuc.Ir;
+
+namespace YucTests;
+
+public static class Program
+{
+    private static int _passed;
+    private static int _failed;
+
+    public static async Task<int> Main()
+    {
+        var suite = new Tests();
+        await suite.RunAll();
+        Console.WriteLine($"通过 {_passed}，失败 {_failed}");
+        return _failed == 0 ? 0 : 1;
+    }
+
+    private sealed class Tests
+    {
+        private readonly string _repoRoot = FindRepoRoot();
+
+        public async Task RunAll()
+        {
+            await Test("示例组件通过检查", async () =>
+            {
+                var r = await Run(["check", "examples/app.vue", "examples/counter.vue", "examples/example.vue", "examples/song_item.vue"], _repoRoot);
+                Require(r.Code == 0, r.Stderr);
+            });
+            await Test("普通变量作为响应式数据源时指出声明位置并建议 ref", async () =>
+            {
+                var dir = TempDir();
+                try
+                {
+                    var file = WriteFile(dir, "bad.vue",
+                        "<script setup lang=\"ts\">\nlet count = 0;\n</script>\n<template>\n  <Label>{{ count }}</Label>\n</template>\n");
+                    var r = await Run(["check", file], dir);
+                    Require(r.Code == 1, "应为失败");
+                    Require(System.Text.RegularExpressions.Regex.IsMatch(r.Stderr, @":2:\d+: error"), r.Stderr);
+                    Require(r.Stderr.Contains("const count = ref(0)"), r.Stderr);
+                }
+                finally { Cleanup(dir); }
+            });
+            await Test("未知 API、错误类型和未知指令都给出源码位置", async () =>
+            {
+                var dir = TempDir();
+                try
+                {
+                    var file = WriteFile(dir, "bad.vue",
+                        "<script setup lang=\"ts\">\nimport { computed, ref } from 'yuri-ui';\nconst title = ref('x');\nfunction mark(): void {}\n</script>\n" +
+                        "<template>\n  <VBox mystery=\"1\">\n    <Button :enabled=\"title\" @click=\"mark\" v-model=\"title\">按钮</Button>\n    <Label class=\"ghost\">文本</Label>\n    <Label v-show=\"title\">显示</Label>\n  </VBox>\n</template>\n" +
+                        "<style scoped>\n.ghost {\n  transform: scale(1);\n}\n</style>\n");
+                    var r = await Run(["check", file], dir);
+                    Require(r.Code == 1, "应为失败");
+                    Require(r.Stderr.Contains("未知的 yuri-ui API \"computed\""), r.Stderr);
+                    Require(r.Stderr.Contains("类型不匹配"), r.Stderr);
+                    Require(r.Stderr.Contains("暂不支持的指令 v-model"), r.Stderr);
+                    Require(r.Stderr.Contains("不支持属性 \"mystery\""), r.Stderr);
+                    Require(r.Stderr.Contains("不支持的 CSS 属性 \"transform\""), r.Stderr);
+                    Require(System.Text.RegularExpressions.Regex.IsMatch(r.Stderr, @"bad\.vue:\d+:\d+: error"), r.Stderr);
+                }
+                finally { Cleanup(dir); }
+            });
+            await Test("v-for 缺少稳定主键、子组件缺少 prop 和未知事件会报错", async () =>
+            {
+                var dir = TempDir();
+                try
+                {
+                    WriteFile(dir, "child.vue",
+                        "<script setup lang=\"ts\">\nconst props = defineProps<{ label: string }>();\nconst emit = defineEmits<{ done: [] }>();\n</script>\n" +
+                        "<template>\n  <Button @click=\"emit('done')\">{{ label }}</Button>\n</template>\n");
+                    var file = WriteFile(dir, "parent.vue",
+                        "<script setup lang=\"ts\">\nimport { ref } from 'yuri-ui';\nimport Child from './child.vue';\nconst items = ref([{ id: 1, label: 'a' }]);\n</script>\n" +
+                        "<template>\n  <VBox>\n    <Child v-for=\"item in items\" :label=\"item.label\" @click=\"item\" />\n  </VBox>\n</template>\n");
+                    var r = await Run(["check", file], dir);
+                    Require(r.Code == 1, "应为失败");
+                    Require(r.Stderr.Contains("v-for 缺少稳定的 :key 主键"), r.Stderr);
+                    Require(r.Stderr.Contains("没有声明事件 \"click\""), r.Stderr);
+                }
+                finally { Cleanup(dir); }
+            });
+            await Test("ref 必须显式使用 .value 读写", async () =>
+            {
+                var dir = TempDir();
+                try
+                {
+                    var shorthand = WriteFile(dir, "short/counter.vue", ShorthandCounter);
+                    var r1 = await Run(["check", shorthand], dir);
+                    Require(r1.Code == 1, "简写应报错");
+                    Require(r1.Stderr.Contains("必须显式使用 .value"), r1.Stderr);
+                    Require(r1.Stderr.Contains("count.value++"), r1.Stderr);
+                    var explicitFile = WriteFile(dir, "explicit/counter.vue", ExplicitCounter);
+                    var r2 = await Run(["check", explicitFile], dir);
+                    Require(r2.Code == 0, r2.Stderr);
+                    var outExpl = Path.Combine(dir, "out-explicit");
+                    var b2 = await Run(["build", explicitFile, "--out", outExpl, "--root", Path.Combine(dir, "explicit")], dir);
+                    Require(b2.Code == 0, b2.Stderr);
+                    var explCode = File.ReadAllText(Path.Combine(outExpl, "counter.cppm"));
+                    Require(explCode.Contains("count_.set(count_.get() + 1.0);"), explCode);
+                    Require(explCode.Contains("count_.set(count_.get() - 1.0);"), explCode);
+                    Require(explCode.Contains("count_.set(0.0);"), explCode);
+                    // 字符串字面量中的文字不参与解析
+                    var literal = WriteFile(dir, "literal.vue",
+                        "<script setup lang=\"ts\">\nimport { ref } from 'yuri-ui';\nconst label = ref('count++ count = 0');\nconst count = ref(0);\nfunction add(): void {\n  count.value++;\n}\n</script>\n" +
+                        "<template><VBox><Label>{{ label }} {{ count }}</Label><Button @click=\"add\">加</Button></VBox></template>\n");
+                    var r3 = await Run(["check", literal], dir);
+                    Require(r3.Code == 0, r3.Stderr);
+                    var outLit = Path.Combine(dir, "out-lit");
+                    var b3 = await Run(["build", literal, "--out", outLit, "--root", dir], dir);
+                    Require(b3.Code == 0, b3.Stderr);
+                    var litCode = File.ReadAllText(Path.Combine(outLit, "literal.cppm"));
+                    Require(litCode.Contains("std::string(\"count++ count = 0\")"), litCode);
+                }
+                finally { Cleanup(dir); }
+            });
+            await Test("ref 显式 .value 错误：遮蔽、只读、非数值、重新绑定与字段写入", async () =>
+            {
+                var dir = TempDir();
+                try
+                {
+                    var file = WriteFile(dir, "err.vue",
+                        "<script setup lang=\"ts\">\nimport { ref, toRefs } from 'yuri-ui';\nconst count = ref(0);\nconst title = ref('a');\nconst other = ref(1);\n" +
+                        "const props = defineProps<{ liked: boolean }>();\nconst { liked } = toRefs(props);\n" +
+                        "function shadow(count: number): void {\n  count++;\n}\n" +
+                        "function shorthand(): void {\n  count++;\n  title++;\n  liked++;\n  count = other;\n}\n" +
+                        "function member(other: { count: number }): void {\n  other.count++;\n}\n" +
+                        "function cold(): void {\n  title.value++;\n}\n" +
+                        "function propw(): void {\n  liked.value++;\n}\n" +
+                        "function rebind(): void {\n  count.value = other;\n}\n" +
+                        "function propassign(): void {\n  liked.value = true;\n}\n" +
+                        "</script>\n<template><Label>{{ count }}{{ title }}</Label></template>\n");
+                    var r = await Run(["check", file], dir);
+                    Require(r.Code == 1, "应为失败");
+                    Require(r.Stderr.Contains("\"count\" 是局部常量或参数，不可自增减"), r.Stderr);
+                    Require(r.Stderr.Contains("必须显式使用 .value"), r.Stderr);
+                    Require(r.Stderr.Contains("赋值目标必须是 ref 的 .value"), r.Stderr);
+                    Require(r.Stderr.Contains("当前类型为 string"), r.Stderr);
+                    Require(r.Stderr.Contains("只读状态"), r.Stderr);
+                    Require(r.Stderr.Contains("禁止给 ref 重新绑定另一个 ref"), r.Stderr);
+                    Require(r.Stderr.Contains("props \"liked\" 是只读的，不能赋值"), r.Stderr);
+                    // count.value = count.value + 1 与对象字段读取合法
+                    var good = WriteFile(dir, "good.vue",
+                        "<script setup lang=\"ts\">\nimport { ref } from 'yuri-ui';\nconst count = ref(0);\nconst stats = ref({ count: 1 });\n" +
+                        "function bump(): void {\n  count.value = count.value + 1;\n  count.value += 2;\n}\n" +
+                        "function read(other: { count: number }): number {\n  const value = other.count + stats.value.count;\n  return value;\n}\n" +
+                        "</script>\n<template><Label>{{ count }}</Label></template>\n");
+                    var goodResult = await Run(["check", good], dir);
+                    Require(goodResult.Code == 0, goodResult.Stderr);
+                    var outDir = Path.Combine(dir, "gen");
+                    var b = await Run(["build", good, "--out", outDir, "--root", dir], dir);
+                    Require(b.Code == 0, b.Stderr);
+                    var code = File.ReadAllText(Path.Combine(outDir, "good.cppm"));
+                    Require(code.Contains("count_.set(((count_.get()) + (1.0)));"), code);
+                    Require(code.Contains("count_.set(((count_.get()) + (2.0)));"), code);
+                }
+                finally { Cleanup(dir); }
+            });
+            await Test("旧版 --shorthand 只启用 void 函数声明写法", async () =>
+            {
+                var dir = TempDir();
+                try
+                {
+                    var file = WriteFile(dir, "void.vue",
+                        "<script setup lang=\"ts\">\nimport { ref } from 'yuri-ui';\nconst count = ref(0);\nvoid add() {\n  count.value++;\n}\nvoid shadow(count: number) {\n  count++;\n}\n</script>\n" +
+                        "<template><Label>{{ count }}</Label></template>\n");
+                    var plain = await Run(["check", file], dir);
+                    Require(plain.Code == 1 && plain.Stderr.Contains("TypeScript 语法错误"), plain.Stderr);
+                    var shortRun = await Run(["check", "--shorthand", file], dir);
+                    Require(shortRun.Code == 1, "遮蔽应报错");
+                    Require(shortRun.Stderr.Contains("不可自增减"), shortRun.Stderr);
+                    var good = WriteFile(dir, "good.vue",
+                        "<script setup lang=\"ts\">\nimport { ref } from 'yuri-ui';\nconst count = ref(0);\nvoid add() {\n  count.value++;\n}\n</script>\n" +
+                        "<template><VBox><Label>{{ count }}</Label><Button @click=\"add\">加</Button></VBox></template>\n");
+                    var ok = await Run(["check", "--shorthand", good], dir);
+                    Require(ok.Code == 0, ok.Stderr);
+                }
+                finally { Cleanup(dir); }
+            });
+            await Test("循环导入报告完整路径", async () =>
+            {
+                var dir = TempDir();
+                try
+                {
+                    WriteFile(dir, "a.vue", "<script setup lang=\"ts\">\nimport B from './b.vue';\n</script>\n<template><B /></template>\n");
+                    var file = WriteFile(dir, "b.vue", "<script setup lang=\"ts\">\nimport A from './a.vue';\n</script>\n<template><A /></template>\n");
+                    var r = await Run(["check", file], dir);
+                    Require(r.Code == 1, "应为失败");
+                    Require(r.Stderr.Contains("循环导入"), r.Stderr);
+                    Require(r.Stderr.Contains("a.vue") && r.Stderr.Contains("b.vue"), r.Stderr);
+                }
+                finally { Cleanup(dir); }
+            });
+            await Test("preview 数据校验失败会报错", async () =>
+            {
+                var dir = TempDir();
+                try
+                {
+                    var file = WriteFile(dir, "child.vue",
+                        "<script setup lang=\"ts\">\nconst props = defineProps<{ title: string }>();\n</script>\n<template><Label>{{ title }}</Label></template>\n" +
+                        "<preview lang=\"json\">\n{ \"width\": -1, \"props\": { \"missing\": 1 } }\n</preview>\n");
+                    var r = await Run(["check", file], dir);
+                    Require(r.Code == 1, "应为失败");
+                    Require(r.Stderr.Contains("preview.width 必须是有限正数"), r.Stderr);
+                    Require(r.Stderr.Contains("未声明的 prop \"missing\""), r.Stderr);
+                }
+                finally { Cleanup(dir); }
+            });
+            await Test("types 生成自包含 SDK、组件、业务模块和 Web Types", async () =>
+            {
+                var dir = TempDir();
+                try
+                {
+                    var outDir = Path.Combine(dir, "types");
+                    var r = await Run(["types", "--out", outDir], dir);
+                    Require(r.Code == 0, r.Stderr);
+                    var sdk = File.ReadAllText(Path.Combine(outDir, "yuri-ui.d.ts"));
+                    Require(sdk.Contains("export interface Ref<T>"), sdk);
+                    Require(sdk.Contains("export interface ReadonlyRef<T>"), sdk);
+                    Require(sdk.Contains("export declare function ref<T>"), sdk);
+                    Require(sdk.Contains("toRefs"), sdk);
+                    Require(!sdk.Contains("from 'vue'") && !sdk.Contains("from \"vue\""), sdk);
+                    Require(sdk.Contains("declare module 'vue'"), sdk);
+                    Require(sdk.Contains("GlobalComponents"), sdk);
+                    Require(sdk.Contains("VBox: DefineComponent"), sdk);
+                    Require(sdk.Contains("export interface VBoxProps"), sdk);
+                    Require(sdk.Contains("export declare const VBox"), sdk);
+                    Require(sdk.Contains("h1: DefineComponent<H1Props>"), sdk);
+                    Require(!File.Exists(Path.Combine(outDir, "components.d.ts")), "组件类型应合并在 yuri-ui.d.ts 中");
+                    Require(!File.Exists(Path.Combine(outDir, "app-player.d.ts")), "UI 库类型目录不应包含业务模块声明");
+                    var webTypes = JsonNode.Parse(File.ReadAllText(Path.Combine(dir, "web-types.json")))!;
+                    var tags = webTypes["contributions"]!["html"]!["tags"]!.AsArray();
+                    Require(tags.Any(t => t?["name"]?.GetValue<string>() == "Button"), "缺少 Button web-types");
+                    // 无 @app/player 的项目不应生成 app-player.d.ts
+                    Require(File.Exists(Path.Combine(outDir, "yuri-ui.d.ts")), "缺少 yuri-ui.d.ts");
+                }
+                finally { Cleanup(dir); }
+            });
+            await Test("build 生成 C++ 模块、IR 和依赖清单，内容未变时保留时间戳", async () =>
+            {
+                var dir = TempDir();
+                try
+                {
+                    var outDir = Path.Combine(dir, "gen");
+                    var r = await Run(["build", "examples/example.vue", "--out", outDir], _repoRoot);
+                    Require(r.Code == 0, r.Stderr);
+                    var example = Path.Combine(outDir, "examples", "example.cppm");
+                    var song = Path.Combine(outDir, "examples", "song_item.cppm");
+                    Require(File.Exists(example) && File.Exists(song), "缺少生成模块");
+                    var text = File.ReadAllText(example);
+                    Require(text.Contains("export module yuri.views.examples.example;"), text);
+                    Require(text.Contains("import yuri.views.examples.song_item;"), text);
+                    Require(text.Contains("Property<std::vector<Song>> songs_"), text);
+                    Require(text.Contains("ForEach"), text);
+                    Require(File.ReadAllText(song).Contains("invoke_event"), "song_item 缺少 invoke_event");
+                    var first = File.GetLastWriteTimeUtc(example);
+                    var r2 = await Run(["build", "examples/example.vue", "--out", outDir], _repoRoot);
+                    Require(r2.Code == 0, r2.Stderr);
+                    Require(File.GetLastWriteTimeUtc(example) == first, "未变化时不应重写文件");
+
+                    var manifest = JsonNode.Parse(File.ReadAllText(Path.Combine(outDir, "manifest.json")))!;
+                    Require(manifest["formatVersion"]!.GetValue<int>() == 1, "manifest 版本");
+                    Require(manifest["modules"]!.AsArray().Any(m => m?["moduleName"]?.GetValue<string>() == "yuri.views.examples.example"), "manifest 模块名");
+
+                    var depfile = Path.Combine(dir, "example.dep");
+                    var r3 = await Run(["build", "examples/example.vue", "--out", outDir, "--depfile", depfile], _repoRoot);
+                    Require(r3.Code == 0, r3.Stderr);
+                    var depText = File.ReadAllText(depfile);
+                    Require(depText.Contains("song_item.vue") && depText.Contains("metadata") && depText.Contains("yuri-ui.json"), depText);
+
+                    var irFile = Path.Combine(dir, "ir.json");
+                    var irRun = await Run(["ir", "examples/example.vue", "--out", irFile], _repoRoot);
+                    Require(irRun.Code == 0, irRun.Stderr);
+                    var ir = JsonNode.Parse(File.ReadAllText(irFile))!;
+                    Require(ir["formatVersion"]!.GetValue<int>() == 1, "IR 版本");
+                    Require(ir["root"]!.GetValue<string>() == "examples/example.vue", "IR root");
+                    Require(ir["blocks"]!["examples/example.vue"] is not null, "IR block");
+                    Require(ir["blocks"]!["examples/song_item.vue"] is not null, "IR child block");
+                }
+                finally { Cleanup(dir); }
+            });
+            await Test("IR、生成模块与冻结基线一致", async () =>
+            {
+                var dir = TempDir();
+                try
+                {
+                    var irFile = Path.Combine(dir, "app.ir.json");
+                    var irRun = await Run(["ir", "examples/app.vue", "--out", irFile], _repoRoot);
+                    Require(irRun.Code == 0, irRun.Stderr);
+                    AssertJsonMatchesBaseline(
+                        JsonNode.Parse(File.ReadAllText(Path.Combine(_repoRoot, "test", "vue_baseline", "app.ir.json")))!,
+                        JsonNode.Parse(File.ReadAllText(irFile))!,
+                        _repoRoot,
+                        "app.ir.json"
+                    );
+                    var playerIr = Path.Combine(dir, "player.ir.json");
+                    var pRun = await Run(["ir", "test/fixtures/player_view.vue", "--out", playerIr], _repoRoot);
+                    Require(pRun.Code == 0, pRun.Stderr);
+                    AssertJsonMatchesBaseline(
+                        JsonNode.Parse(File.ReadAllText(Path.Combine(_repoRoot, "test", "vue_baseline", "player.ir.json")))!,
+                        JsonNode.Parse(File.ReadAllText(playerIr))!,
+                        _repoRoot,
+                        "player.ir.json"
+                    );
+                    var outDir = Path.Combine(dir, "codegen");
+                    var b = await Run(["build", "examples/app.vue", "examples/example.vue", "test/fixtures/player_view.vue", "--out", outDir], _repoRoot);
+                    Require(b.Code == 0, b.Stderr);
+                    foreach (var rel in new[]
+                    {
+                        "examples/app.cppm", "examples/counter.cppm", "examples/example.cppm",
+                        "examples/song_item.cppm", "test/fixtures/player_view.cppm",
+                    })
+                    {
+                        var expected = File.ReadAllText(Path.Combine(_repoRoot, "test", "vue_baseline", "codegen", rel));
+                        var actual = File.ReadAllText(Path.Combine(outDir, rel));
+                        Require(expected == actual, $"生成模块与基线不一致：{rel}");
+                    }
+                    var planOut = Path.Combine(dir, "plan");
+                    var planRun = await Run(["plan", "examples/example.vue", "--out", planOut, "--root", Path.Combine(_repoRoot, "examples")], _repoRoot);
+                    Require(planRun.Code == 0, planRun.Stderr);
+                    var plan = JsonNode.Parse(planRun.Stdout)!;
+                    Require(plan["modules"]!.AsArray().Any(m => m?["id"]?.GetValue<string>() == "example.vue"), planRun.Stdout);
+                    Require(plan["modules"]!.AsArray().Any(m =>
+                        m?["id"]?.GetValue<string>() == "example.vue" &&
+                        m["depends"]!.AsArray().Any(d => d!.GetValue<string>().EndsWith("song_item.vue"))), planRun.Stdout);
+                }
+                finally { Cleanup(dir); }
+            });
+            await Test("纯布局组件可以省略 script 块", async () =>
+            {
+                var dir = TempDir();
+                try
+                {
+                    var noScript = WriteFile(dir, "layout.vue",
+                        "<template>\n  <Label text=\"yuri is yes\" />\n</template>\n");
+                    var r = await Run(["check", noScript], dir);
+                    Require(r.Code == 0, r.Stderr);
+                    var outNoScript = Path.Combine(dir, "out-no-script");
+                    var b1 = await Run(["build", noScript, "--out", outNoScript, "--root", dir], dir);
+                    Require(b1.Code == 0, b1.Stderr);
+                    var code1 = File.ReadAllText(Path.Combine(outNoScript, "layout.cppm"));
+                    Require(code1.Contains("yuri::ui::dsl::mount_into"), code1);
+                    Require(code1.Contains("yuri::ui::dsl::Label"), code1);
+
+                    var emptyScript = WriteFile(dir, "layout_script.vue",
+                        "<template>\n  <Label text=\"yuri is yes\" />\n</template>\n<script setup lang=\"ts\">\n</script>\n");
+                    var r2 = await Run(["check", emptyScript], dir);
+                    Require(r2.Code == 0, r2.Stderr);
+                    var outEmpty = Path.Combine(dir, "out-empty-script");
+                    var b2 = await Run(["build", emptyScript, "--out", outEmpty, "--root", dir], dir);
+                    Require(b2.Code == 0, b2.Stderr);
+                }
+                finally { Cleanup(dir); }
+            });
+            await Test("静态表达式在编译期折叠为静态属性", async () =>
+            {
+                var dir = TempDir();
+                try
+                {
+                    var file = WriteFile(dir, "static.vue",
+                        "<script setup lang=\"ts\">\nimport { ref } from 'yuri-ui';\nconst count = ref(0);\n</script>\n" +
+                        "<template>\n  <VBox>\n    <Label height=\"68\" :width=\"120\">x</Label>\n    <Button :enabled=\"count > 0\">ok</Button>\n  </VBox>\n</template>\n");
+                    var outDir = Path.Combine(dir, "gen");
+                    var r = await Run(["build", file, "--out", outDir, "--root", dir], dir);
+                    Require(r.Code == 0, r.Stderr);
+                    var text = File.ReadAllText(Path.Combine(outDir, "static.cppm"));
+                    Require(text.Contains(".height(68.0f)"), text);
+                    Require(text.Contains(".width(120.0f)"), text);
+                }
+                finally { Cleanup(dir); }
+            });
+            await Test("create 支持本地工作区、默认 libs、third_party、带空格路径与错误拒绝", async () =>
+            {
+                var dir = TempDir("yuc fixture space ");
+                try
+                {
+                    var fixture = Path.Combine(dir, "framework repo");
+                    Directory.CreateDirectory(Path.Combine(fixture, "cmake"));
+                    Directory.CreateDirectory(Path.Combine(fixture, "metadata"));
+                    File.WriteAllText(Path.Combine(fixture, "cmake", "toolchain.cmake"), "# fixture\n");
+                    File.WriteAllText(Path.Combine(fixture, "cmake", "cxx_modules.cmake"), "# fixture\n");
+                    File.WriteAllText(Path.Combine(fixture, "cmake", "yuri-ui-views.cmake"), "# fixture\n");
+                    File.Copy(Path.Combine(_repoRoot, "metadata", "yuri-ui.json"), Path.Combine(fixture, "metadata", "yuri-ui.json"));
+                    Directory.CreateDirectory(Path.Combine(fixture, "types"));
+                    File.WriteAllText(Path.Combine(fixture, "types", "yuri-ui.d.ts"), "export interface Ref<T> { value: T }\n", new UTF8Encoding(false));
+                    File.WriteAllText(Path.Combine(fixture, "web-types.json"), "{}\n", new UTF8Encoding(false));
+                    File.WriteAllText(Path.Combine(fixture, "tsconfig.json"), "{}\n", new UTF8Encoding(false));
+                    WriteFile(fixture, "README.md", "fixture\n");
+                    Require(Git(fixture, "init") == 0, "git init 失败");
+                    Require(Git(fixture, "add", ".") == 0, "git add 失败");
+                    Require(Git(fixture, "commit", "-m", "init") == 0, "git commit 失败");
+                    var head = GitOutput(fixture, "rev-parse", "HEAD").Trim();
+                    Require(head.Length >= 7, "无法读取 fixture 提交");
+                    // 未提交文件也应被本地工作区复制包含
+                    File.WriteAllText(Path.Combine(fixture, "uncommitted-marker.txt"), "working tree", new UTF8Encoding(false));
+
+                    var project = Path.Combine(dir, "third party project");
+                    var r = await Run(["create", "radio", "--output", project, "--libs-dir", "third_party", "--repo", fixture], dir);
+                    Require(r.Code == 0, r.Stdout + r.Stderr);
+                    Require(File.Exists(Path.Combine(project, "CMakeLists.txt")), "缺少 CMakeLists.txt");
+                    Require(File.Exists(Path.Combine(project, "src", "app.vue")), "缺少 src/app.vue");
+                    Require(File.Exists(Path.Combine(project, "src", "main.cpp")), "缺少 src/main.cpp");
+                    Require(File.Exists(Path.Combine(project, "tsconfig.json")), "缺少 tsconfig.json");
+                    Require(File.Exists(Path.Combine(project, "package.json")), "缺少 package.json");
+                    Require(!File.Exists(Path.Combine(project, "generated", "types", "yuri-ui.d.ts")), "yuri-ui.d.ts 不应生成到 generated 目录");
+                    Require(File.Exists(Path.Combine(project, "third_party", "yuri-ui", "types", "yuri-ui.d.ts")), "缺少依赖目录中的类型声明");
+                    var projectTsconfig = File.ReadAllText(Path.Combine(project, "tsconfig.json"));
+                    Require(projectTsconfig.Contains("extends") && projectTsconfig.Contains("third_party/yuri-ui/tsconfig.json"), projectTsconfig);
+                    var projectPackage = JsonNode.Parse(File.ReadAllText(Path.Combine(project, "package.json")))!;
+                    Require(projectPackage["web-types"]!.GetValue<string>() == "./third_party/yuri-ui/web-types.json", projectPackage.ToJsonString());
+                    var cmake = File.ReadAllText(Path.Combine(project, "CMakeLists.txt"));
+                    Require(cmake.Contains("third_party/yuri-ui") && !cmake.Contains("libs/yuri-ui"), cmake);
+                    Require(cmake.Contains("include(\"${YURI_SOURCE_DIR}/cmake/yuri-ui-views.cmake\")"), cmake);
+                    Require(cmake.Contains("cmake_diagnostic(SET CMD_EXPERIMENTAL IGNORE)"), cmake);
+                    Require(cmake.Contains("\n\nproject("), cmake);
+                    Require(!cmake.Contains("OUTPUT_DIRECTORY"), "默认应生成到源码目录的 generated/，不应覆盖到构建目录");
+                    var gitignore = File.ReadAllText(Path.Combine(project, ".gitignore"));
+                    Require(gitignore.Contains("src/generated/"), gitignore);
+                    var config = ProjectConfig.TryLoad(project)!;
+                    Require(config.Entry == "src/app.vue", "yuc.json entry");
+                    Require(config.LibsDir == "third_party/yuri-ui", "yuc.json libsDir");
+                    Require(config.FrameworkCommit == head, "yuc.json commit");
+                    Require(File.Exists(Path.Combine(project, "third_party", "yuri-ui", "metadata", "yuri-ui.json")), "缺少框架源码克隆");
+                    Require(File.Exists(Path.Combine(project, "third_party", "yuri-ui", "uncommitted-marker.txt")), "本地工作区未提交修改未被复制");
+                    // 在项目内 check / types 能读取 yuc.json 指向的元数据
+                    var check = await Run(["check", "src/app.vue"], project);
+                    Require(check.Code == 0, check.Stderr);
+                    // 用户编辑的 tsconfig 在 types 后保留并提示差异
+                    var tsconfig = Path.Combine(project, "tsconfig.json");
+                    File.WriteAllText(tsconfig, "{\n  \"compilerOptions\": { \"strict\": true, \"paths\": { \"yuri-ui\": [\"./custom/yuri-ui.d.ts\"] } }\n}\n");
+                    var typesRun = await Run(["types", "--out", "generated/types"], project);
+                    Require(typesRun.Code == 0, typesRun.Stderr);
+                    Require(File.ReadAllText(tsconfig).Contains("./custom/yuri-ui.d.ts"), "用户 tsconfig 不应被覆盖");
+                    Require(typesRun.Stderr.Contains("tsconfig.json"), typesRun.Stderr);
+                    Require(!File.Exists(Path.Combine(project, "generated", "types", "yuri-ui.d.ts")), "项目中不应重新生成 yuri-ui.d.ts");
+
+                    // 非空目录拒绝覆盖并保留文件
+                    var nonEmpty = Path.Combine(dir, "existing");
+                    Directory.CreateDirectory(nonEmpty);
+                    File.WriteAllText(Path.Combine(nonEmpty, "keep.txt"), "keep");
+                    var refuse = await Run(["create", "bad", "--output", nonEmpty, "--repo", fixture], dir);
+                    Require(refuse.Code == 1 && File.ReadAllText(Path.Combine(nonEmpty, "keep.txt")) == "keep", refuse.Stderr);
+                    // 无效 ref 保留空目录
+                    var badRefDir = Path.Combine(dir, "bad-ref");
+                    Directory.CreateDirectory(badRefDir);
+                    var badRef = await Run(["create", "bad", "--output", badRefDir, "--repo", fixture, "--ref", "no-such-ref-xyz"], dir);
+                    Require(badRef.Code == 1, "无效 ref 应失败");
+                    Require(!Directory.EnumerateFileSystemEntries(badRefDir).Any(), "失败时不应留下文件");
+                    // 依赖目录写到项目外拒绝
+                    var outside = await Run(["create", "bad", "--output", Path.Combine(dir, "outside"), "--libs-dir", "../escape", "--repo", fixture], dir);
+                    Require(outside.Code == 1, "项目外依赖路径应拒绝");
+                    // 默认 libs 目录
+                    var defaultProj = Path.Combine(dir, "music_demo");
+                    var defRun = await Run(["new", "project", "music_demo", "--output", defaultProj, "--repo", fixture], dir);
+                    Require(defRun.Code == 0, defRun.Stdout + defRun.Stderr);
+                    var defCmake = File.ReadAllText(Path.Combine(defaultProj, "CMakeLists.txt"));
+                    Require(defCmake.Contains("libs/yuri-ui"), defCmake);
+                    Require(File.Exists(Path.Combine(defaultProj, "libs", "yuri-ui", "cmake", "toolchain.cmake")), "默认依赖目录");
+                }
+                finally { Cleanup(dir); }
+            });
+            await Test("h1-h6 映射为带字重预设的 Label 角色", async () =>
+            {
+                var dir = TempDir();
+                try
+                {
+                    var file = WriteFile(dir, "headings.vue",
+                        "<script setup lang=\"ts\">\n</script>\n<template>\n  <VBox>\n    <h1>一级</h1>\n    <h2 color=\"#112233\">二级</h2>\n" +
+                        "    <h3>三级</h3>\n    <h4>四级</h4>\n    <h5>五级</h5>\n    <h6>六级</h6>\n  </VBox>\n</template>\n");
+                    var checkResult = await Run(["check", file], dir);
+                    Require(checkResult.Code == 0, checkResult.Stderr);
+                    var outDir = Path.Combine(dir, "gen");
+                    var built = await Run(["build", file, "--out", outDir, "--root", dir], dir);
+                    Require(built.Code == 0, built.Stderr);
+                    var code = File.ReadAllText(Path.Combine(outDir, "headings.cppm"));
+                    for (int i = 1; i <= 6; i++)
+                    {
+                        Require(code.Contains($"yuri::ui::components::LabelRole::Heading{i}"), code);
+                    }
+                    Require(code.Contains(".color(0xff112233u)"), code);
+                    var irFile = Path.Combine(dir, "headings.ir.json");
+                    var irRun = await Run(["ir", file, "--out", irFile], dir);
+                    Require(irRun.Code == 0, irRun.Stderr);
+                    var ir = JsonNode.Parse(File.ReadAllText(irFile))!;
+                    var children = ir["blocks"]!["headings.vue"]!["root"]!["children"]!.AsArray();
+                    Require(children.Count == 6, "应有六个标题节点");
+                    for (int i = 1; i <= 6; i++)
+                    {
+                        Require(
+                            children[i - 1]!["attrs"]!["role"]!["static"]!.GetValue<string>() == $"Heading{i}",
+                            "标题默认角色错误"
+                        );
+                    }
+                    // 显式 role 覆盖标题预设
+                    var custom = WriteFile(dir, "custom.vue",
+                        "<script setup lang=\"ts\">\n</script>\n<template><h1 role=\"Title\">标题</h1></template>\n");
+                    var customOut = Path.Combine(dir, "gen2");
+                    var customBuild = await Run(["build", custom, "--out", customOut, "--root", dir], dir);
+                    Require(customBuild.Code == 0, customBuild.Stderr);
+                    var customCode = File.ReadAllText(Path.Combine(customOut, "custom.cppm"));
+                    Require(customCode.Contains("LabelRole::Title") && !customCode.Contains("Heading1"), customCode);
+                }
+                finally { Cleanup(dir); }
+            });
+            await Test("模板与样式边界诊断", async () =>
+            {
+                var dir = TempDir();
+                try
+                {
+                    var file = WriteFile(dir, "edges.vue",
+                        "<script setup lang=\"ts\">\nimport { ref } from 'yuri-ui';\nconst show = ref(true);\nconst mode = ref(1);\nfunction noop(): void {}\n</script>\n" +
+                        "<template>\n  <VBox>\n    <Label v-if=\"show\">一</Label>\n    <Label v-else-if=\"show\">二</Label>\n    <Label v-else>三</Label>\n" +
+                        "    <Button @click=\"noop\" @dblclick=\"noop\">按钮</Button>\n    <Label class=\"justify-between\">x</Label>\n  </VBox>\n</template>\n" +
+                        "<style scoped>\n@media (min-width: 100px) { .x { color: #fff; } }\n</style>\n");
+                    var r = await Run(["check", file], dir);
+                    Require(r.Code == 1, "应为失败");
+                    Require(r.Stderr.Contains("暂不支持事件修饰符") == false, r.Stderr);
+                    Require(r.Stderr.Contains("暂不支持 CSS at-rule"), r.Stderr);
+                    Require(r.Stderr.Contains("不支持事件 @dblclick") || r.Stderr.Contains("没有声明事件") == false, r.Stderr);
+                    var css = WriteFile(dir, "css.vue",
+                        "<script setup lang=\"ts\">\nimport { ref } from 'yuri-ui';\nconst current = ref(false);\nfunction toggle(): void { current.value = !current.value; }\n</script>\n" +
+                        "<template>\n  <VBox class=\"p-2 px-4\"><Label :class=\"{ current }\">x</Label><Button @click=\"toggle\">切换</Button></VBox>\n</template>\n" +
+                        "<style scoped>\n.current { color: #e85579; }\n</style>\n");
+                    var ok = await Run(["check", css], dir);
+                    Require(ok.Code == 0, ok.Stderr);
+                }
+                finally { Cleanup(dir); }
+            });
+        }
+
+        private const string ShorthandCounter = """
+<script setup lang="ts">
+import { ref } from 'yuri-ui';
+const count = ref(0);
+function add(): void {
+  count++;
+}
+function dec(): void {
+  count--;
+}
+function reset(): void {
+  count = 0;
+}
+</script>
+<template>
+  <VBox class="gap-3 p-4">
+    <Label>{{ count }}</Label>
+    <Button @click="add">加</Button>
+    <Button @click="dec">减</Button>
+    <Button :enabled="count > 0" @click="reset">重置</Button>
+  </VBox>
+</template>
+""";
+
+        private const string ExplicitCounter = """
+<script setup lang="ts">
+import { ref } from 'yuri-ui';
+const count = ref(0);
+function add(): void {
+  count.value++;
+}
+function dec(): void {
+  count.value--;
+}
+function reset(): void {
+  count.value = 0;
+}
+</script>
+<template>
+  <VBox class="gap-3 p-4">
+    <Label>{{ count }}</Label>
+    <Button @click="add">加</Button>
+    <Button @click="dec">减</Button>
+    <Button :enabled="count > 0" @click="reset">重置</Button>
+  </VBox>
+</template>
+""";
+
+        private static async Task Test(string name, Func<Task> body)
+        {
+            try
+            {
+                await body();
+                _passed++;
+                Console.WriteLine($"✔ {name}");
+            }
+            catch (Exception ex)
+            {
+                _failed++;
+                Console.WriteLine($"✘ {name}\n  {ex.Message}");
+            }
+        }
+
+        private static void Require(bool condition, string message)
+        {
+            if (!condition) throw new Exception(message);
+        }
+
+        private static string FindRepoRoot()
+        {
+            var env = Environment.GetEnvironmentVariable("PIXEL_JOURNEY_ROOT");
+            if (!string.IsNullOrEmpty(env) && File.Exists(Path.Combine(env, "examples", "counter.vue"))) return Path.GetFullPath(env);
+            foreach (var start in new[] { AppContext.BaseDirectory, Environment.CurrentDirectory })
+            {
+                var dir = new DirectoryInfo(start);
+                while (dir is not null)
+                {
+                    if (File.Exists(Path.Combine(dir.FullName, "examples", "counter.vue")) &&
+                        File.Exists(Path.Combine(dir.FullName, "docs", "vue.md")))
+                    {
+                        return dir.FullName;
+                    }
+                    var sibling = Path.Combine(dir.FullName, "pixel-journey");
+                    if (File.Exists(Path.Combine(sibling, "examples", "counter.vue"))) return sibling;
+                    dir = dir.Parent;
+                }
+            }
+            throw new Exception("找不到 pixel-journey 仓库根目录，可设置 PIXEL_JOURNEY_ROOT");
+        }
+
+        private static string TempDir(string prefix = "yuc-cs-test-")
+        {
+            var dir = Path.Combine(Path.GetTempPath(), prefix + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            return dir;
+        }
+
+        private static void Cleanup(string dir)
+        {
+            try
+            {
+                if (Directory.Exists(dir))
+                {
+                    foreach (var file in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
+                    {
+                        File.SetAttributes(file, FileAttributes.Normal);
+                    }
+                    Directory.Delete(dir, true);
+                }
+            }
+            catch
+            {
+                // 忽略清理失败
+            }
+        }
+
+        private static string WriteFile(string dir, string relative, string content)
+        {
+            var file = Path.Combine(dir, relative.Replace('/', Path.DirectorySeparatorChar));
+            var parent = Path.GetDirectoryName(file);
+            if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+            File.WriteAllText(file, content, new UTF8Encoding(false));
+            return file;
+        }
+
+        private static async Task<(int Code, string Stdout, string Stderr)> Run(string[] args, string cwd)
+        {
+            var previous = Environment.CurrentDirectory;
+            Environment.CurrentDirectory = cwd;
+            var outWriter = new StringWriter();
+            var errWriter = new StringWriter();
+            try
+            {
+                int code = await Cli.RunAsync(args, outWriter, errWriter);
+                return (code, outWriter.ToString(), errWriter.ToString());
+            }
+            finally
+            {
+                Environment.CurrentDirectory = previous;
+            }
+        }
+
+        private static int Git(string cwd, params string[] args)
+        {
+            return RunGit(cwd, args).Code;
+        }
+
+        private static string GitOutput(string cwd, params string[] args)
+        {
+            return RunGit(cwd, args).Stdout;
+        }
+
+        private static (int Code, string Stdout, string Stderr) RunGit(string cwd, string[] args)
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = "git",
+                WorkingDirectory = cwd,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+            psi.ArgumentList.Add("-c");
+            psi.ArgumentList.Add("user.name=YucTest");
+            psi.ArgumentList.Add("-c");
+            psi.ArgumentList.Add("user.email=yuc@test");
+            foreach (var arg in args) psi.ArgumentList.Add(arg);
+            using var process = Process.Start(psi)!;
+            var stdout = process.StandardOutput.ReadToEnd();
+            var stderr = process.StandardError.ReadToEnd();
+            process.WaitForExit();
+            return (process.ExitCode, stdout, stderr);
+        }
+
+        private static void AssertJsonMatchesBaseline(JsonNode expected, JsonNode actual, string repoRoot, string label)
+        {
+            var normalizedActual = NormalizeIrPaths(actual, repoRoot);
+            var detail = NodesEqual(expected, normalizedActual);
+            if (detail is not null)
+            {
+                throw new Exception($"{label} 与基线不一致：{detail}");
+            }
+        }
+
+        private static string? NodesEqual(JsonNode? a, JsonNode? b, string path = "$")
+        {
+            if (a is null && b is null) return null;
+            if (a is null || b is null) return $"{path} 一侧为空";
+            if (a is JsonObject ao && b is JsonObject bo)
+            {
+                if (ao.Count != bo.Count) return $"{path} 字段数量不同";
+                foreach (var (key, av) in ao)
+                {
+                    if (!bo.TryGetPropertyValue(key, out var bv)) return $"{path}.{key} 缺失";
+                    var inner = NodesEqual(av, bv, path + "." + key);
+                    if (inner is not null) return inner;
+                }
+                return null;
+            }
+            if (a is JsonArray aa && b is JsonArray ba)
+            {
+                if (aa.Count != ba.Count) return $"{path} 数组长度不同";
+                for (int i = 0; i < aa.Count; i++)
+                {
+                    var inner = NodesEqual(aa[i], ba[i], $"{path}[{i}]");
+                    if (inner is not null) return inner;
+                }
+                return null;
+            }
+            if (a is JsonValue av2 && b is JsonValue bv2)
+            {
+                if (av2.TryGetValue<string>(out var sa) && bv2.TryGetValue<string>(out var sb))
+                {
+                    return sa == sb ? null : $"{path} 值不同：{sa} != {sb}";
+                }
+                if (av2.TryGetValue<bool>(out var ba2) && bv2.TryGetValue<bool>(out var bb2))
+                {
+                    return ba2 == bb2 ? null : $"{path} 值不同";
+                }
+                if (av2.TryGetValue<double>(out var da) && bv2.TryGetValue<double>(out var db))
+                {
+                    return da == db ? null : $"{path} 值不同：{da} != {db}";
+                }
+                return a.ToJsonString() == b.ToJsonString() ? null : $"{path} 值不同";
+            }
+            return $"{path} 类型不同";
+        }
+
+        private static JsonNode NormalizeIrPaths(JsonNode node, string repoRoot)
+        {
+            if (node is JsonObject obj)
+            {
+                var copy = new JsonObject();
+                foreach (var (key, value) in obj)
+                {
+                    if (value is JsonValue jsonValue && (key == "file" || key == "sourceFile") &&
+                        jsonValue.TryGetValue<string>(out var text))
+                    {
+                        var normalized = Path.IsPathRooted(text) ? Path.GetRelativePath(repoRoot, text).Replace('\\', '/') : text;
+                        copy[key] = normalized;
+                    }
+                    else
+                    {
+                        copy[key] = value is null ? null : NormalizeIrPaths(value, repoRoot);
+                    }
+                }
+                return copy;
+            }
+            if (node is JsonArray array)
+            {
+                var copy = new JsonArray();
+                foreach (var item in array) copy.Add(item is null ? null : NormalizeIrPaths(item, repoRoot));
+                return copy;
+            }
+            return node.DeepClone();
+        }
+    }
+}
