@@ -255,6 +255,7 @@ public sealed class Compiler {
         }
 
         var scopedRules = new List<CssRule>();
+        var scopedKeyframes = new Dictionary<string, List<KeyframeBlock>>();
         foreach (var style in descriptor.Styles) {
             if (!style.Scoped) {
                 ReportAtOffsets(
@@ -275,7 +276,7 @@ public sealed class Compiler {
                 );
             }
 
-            var rules = Styles.ParseScopedCss(
+            var sheet = Styles.ParseScopedCss(
                 style.Content,
                 style.ContentStart,
                 sourceMap,
@@ -283,7 +284,10 @@ public sealed class Compiler {
                 _diags
             );
 
-            scopedRules.AddRange(rules);
+            scopedRules.AddRange(sheet.Rules);
+            foreach ((string name, List<KeyframeBlock> frames) in sheet.Keyframes) {
+                scopedKeyframes[name] = frames;
+            }
         }
 
         var analyzer = new ScriptAnalyzer(
@@ -312,6 +316,7 @@ public sealed class Compiler {
             TemplateStart = descriptor.Template.ContentStart,
             Analyzer = analyzer,
             ScopedRules = scopedRules,
+            ScopedKeyframes = scopedKeyframes,
             ReportFn = (s, e, m, sug, code) => {
                 ReportAtOffsets(s, e, m, sug, code);
                 return true;
@@ -379,6 +384,9 @@ public sealed class Compiler {
             styleRules.Add(new IrStyleRule {
                 ClassName = rule.ClassName,
                 Layer = "scoped",
+                State = rule.State,
+                Pseudo = rule.Pseudo,
+                ReducedMotion = rule.ReducedMotion,
                 Order = index,
                 Declarations = declarations
             });

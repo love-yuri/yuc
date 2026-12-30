@@ -35,7 +35,7 @@ public static class Program
             await Test("示例组件通过检查", async () =>
             {
                 var r = await Run(["check", "examples/app.vue", "examples/counter.vue", "examples/example.vue", "examples/song_item.vue",
-                    "test/fixtures/player_view.vue"], _fixtureRoot);
+                    "test/fixtures/player_view.vue", "test/fixtures/hello_button.vue"], _fixtureRoot);
                 Require(r.Code == 0, r.Stderr);
             });
             await Test("普通变量作为响应式数据源时指出声明位置并建议 ref", async () =>
@@ -60,14 +60,14 @@ public static class Program
                     var file = WriteFile(dir, "bad.vue",
                         "<script setup lang=\"ts\">\nimport { computed, ref } from 'yuri-ui';\nconst title = ref('x');\nfunction mark(): void {}\n</script>\n" +
                         "<template>\n  <VBox mystery=\"1\">\n    <Button :enabled=\"title\" @click=\"mark\" v-model=\"title\">按钮</Button>\n    <Label class=\"ghost\">文本</Label>\n    <Label v-show=\"title\">显示</Label>\n  </VBox>\n</template>\n" +
-                        "<style scoped>\n.ghost {\n  transform: scale(1);\n}\n</style>\n");
+                        "<style scoped>\n.ghost {\n  float: left;\n}\n</style>\n");
                     var r = await Run(["check", file], dir);
                     Require(r.Code == 1, "应为失败");
                     Require(r.Stderr.Contains("未知的 yuri-ui API \"computed\""), r.Stderr);
                     Require(r.Stderr.Contains("类型不匹配"), r.Stderr);
                     Require(r.Stderr.Contains("暂不支持的指令 v-model"), r.Stderr);
                     Require(r.Stderr.Contains("不支持属性 \"mystery\""), r.Stderr);
-                    Require(r.Stderr.Contains("不支持的 CSS 属性 \"transform\""), r.Stderr);
+                    Require(r.Stderr.Contains("不支持的 CSS 属性 \"float\""), r.Stderr);
                     Require(System.Text.RegularExpressions.Regex.IsMatch(r.Stderr, @"bad\.vue:\d+:\d+: error"), r.Stderr);
                 }
                 finally { Cleanup(dir); }
@@ -564,6 +564,78 @@ public static class Program
                 }
                 finally { Cleanup(dir); }
             });
+            await Test("按钮共享同一类条件并按字段优先级覆盖，纯色叶节点不创建空布局", async () =>
+            {
+                var dir = TempDir();
+                try {
+                    WriteFile(dir, "app.vue", """
+                        <script setup lang="ts">
+                        import { ref } from 'yuri-ui'
+                        const selected = ref(false)
+                        const alert = ref(false)
+                        </script>
+                        <template>
+                          <VBox>
+                            <Button :class="{ active: selected, alert: alert }">按钮</Button>
+                            <div class="tile" width="8"/>
+                            <div class="tile"><span>内容</span></div>
+                          </VBox>
+                        </template>
+                        <style scoped>
+                        .active { background-color: #123456; color: #ffffff; border-radius: 3px; padding: 4px; font-size: 16px; }
+                        .alert { color: #ff0000; }
+                        .tile { background-color: #123456; }
+                        </style>
+                        """);
+                    var r = await Run(["build", "app.vue", "--out", "gen"], dir);
+                    Require(r.Code == 0, r.Stderr);
+                    var cpp = File.ReadAllText(Path.Combine(dir, "gen", "app.cppm"));
+                    Require(cpp.Split("bind_button_appearance(").Length == 2, cpp);
+                    Require(cpp.Split("selected_.expression()").Length == 2, cpp);
+                    Require(cpp.Split("if (active[0])").Length == 6, cpp);
+                    int first = cpp.IndexOf("result.foreground = 0xffffffffu", StringComparison.Ordinal);
+                    Require(first >= 0 && cpp.IndexOf("if (active[1]) result.foreground = 0xffff0000u", StringComparison.Ordinal) > first, cpp);
+                    Require(cpp.Split("dsl::Border()").Length == 3 && cpp.Split("dsl::VBox()").Length == 3, cpp);
+                } finally { Cleanup(dir); }
+            });
+            await Test("静态标签盒样式、同级动态颜色与双向滚动保留到 IR 和 C++", async () =>
+            {
+                var dir = TempDir();
+                try {
+                    WriteFile(dir, "app.vue", """
+                        <script setup lang="ts">
+                        import { ref } from 'yuri-ui'
+                        const alert = ref(false)
+                        </script>
+                        <template>
+                          <ScrollArea class="overflow-auto" :reset-key="alert ? 'logs' : 'code'">
+                            <span class="chip text-slate-500" :class="{ 'text-rose-500': alert, 'text-emerald-600': !alert }">状态</span>
+                            <div class="overflow-x-auto"><Label class="chip">代码</Label></div>
+                            <div class="lines"><span>内容</span></div>
+                            <Label class="bg-slate-500" :class="{ 'bg-rose-500': alert }">提示</Label>
+                          </ScrollArea>
+                        </template>
+                        <style scoped>
+                        .chip { background-color: #eeeeee; padding: 4px; border-radius: 8px; }
+                        .lines { overflow-y: scroll; }
+                        </style>
+                        """);
+                    var r = await Run(["build", "app.vue", "--out", "gen"], dir);
+                    Require(r.Code == 0, r.Stderr);
+                    var cpp = File.ReadAllText(Path.Combine(dir, "gen", "app.cppm"));
+                    Require(cpp.Split("style_wrap(").Length == 4 && cpp.Contains("style.padding(") && cpp.Contains("spec.normal().background(value)"), cpp);
+                    Require(cpp.Contains("ScrollAxes::Both") && cpp.Contains("ScrollAxes::Horizontal"), cpp);
+                    Require(cpp.Split("dsl::ScrollArea()").Length == 4 && cpp.Contains(".reset_key("), cpp);
+                    var ir = await Run(["ir", "app.vue", "--out", "page.json"], dir);
+                    Require(ir.Code == 0, ir.Stderr);
+                    var root = JsonNode.Parse(File.ReadAllText(Path.Combine(dir, "page.json")))!["blocks"]!["app.vue"]!["root"]!;
+                    var style = root["children"]![0]!["style"]!;
+                    Require(style["base"]!["color"]!.GetValue<uint>() == 0xff64748b, cpp);
+                    var rules = style["dynamic"]!["color"]!.AsArray();
+                    Require(rules.Count == 2 && rules[0]!["value"]!.GetValue<uint>() == 0xfff43f5e &&
+                            rules[1]!["value"]!.GetValue<uint>() == 0xff059669, cpp);
+                } finally { Cleanup(dir); }
+            });
             await Test("纯布局组件可以省略 script 块", async () =>
             {
                 var dir = TempDir();
@@ -587,6 +659,47 @@ public static class Program
                     var outEmpty = Path.Combine(dir, "out-empty-script");
                     var b2 = await Run(["build", emptyScript, "--out", outEmpty, "--root", dir], dir);
                     Require(b2.Code == 0, b2.Stderr);
+                }
+                finally { Cleanup(dir); }
+            });
+            await Test("统一原生样式编译为状态、过渡、关键帧动画与伪元素", async () =>
+            {
+                var dir = TempDir();
+                try
+                {
+                    var outDir = Path.Combine(dir, "gen");
+                    var r = await Run(["build", "test/fixtures/hello_button.vue", "--out", outDir], _fixtureRoot);
+                    Require(r.Code == 0, r.Stderr);
+                    var code = File.ReadAllText(Path.Combine(outDir, "test", "fixtures", "hello_button.cppm"));
+                    Require(code.Contains("yuri::ui::views::style_wrap"), code);
+                    Require(code.Contains("yuri::ui::style::build_style"), code);
+                    Require(code.Contains("yuri::ui::style::LinearGradient"), code);
+                    Require(code.Contains("yuri::ui::style::BoxShadow"), code);
+                    Require(code.Contains("style.hover().transform"), code);
+                    Require(code.Contains("transition_duration_override(80.0f)"), code);
+                    Require(code.Contains("style.before_decoration"), code);
+                    Require(code.Contains("style.after_decoration"), code);
+                    Require(code.Contains("disable_animation_on_reduced_motion(true)"), code);
+                    Require(code.Contains("disable_transition_on_reduced_motion(true)"), code);
+                    Require(code.Contains("animation_0.frames.push_back"), code);
+                    Require(code.Contains(".bold(true)") && code.Contains(".letter_spacing(1.0f)"), code);
+                    Require(code.Contains(".content_align(yuri::ui::layout::Alignment::Center)"), code);
+                    Require(code.Contains("halignment(yuri::ui::layout::HorizontalAlignment::Left)"), code);
+
+                    var irFile = Path.Combine(dir, "hello.ir.json");
+                    var irRun = await Run(["ir", "test/fixtures/hello_button.vue", "--out", irFile], _fixtureRoot);
+                    Require(irRun.Code == 0, irRun.Stderr);
+                    var ir = JsonNode.Parse(File.ReadAllText(irFile))!;
+                    var root = ir["blocks"]!["test/fixtures/hello_button.vue"]!["root"]!;
+                    var style = root["style"]!;
+                    Require(style["base"]!["gradient"] is not null, "IR 缺少线性渐变");
+                    Require(style["base"]!["boxShadows"] is not null, "IR 缺少阴影");
+                    Require(style["states"]!["hover"]!["transform"] is not null, "IR 缺少 hover 变换");
+                    Require(style["states"]!["active"]!["transitionDurationMs"] is not null, "IR 缺少 active 过渡时长");
+                    Require(style["transitions"]!["transform"] is not null, "IR 缺少过渡定义");
+                    Require(style["animations"]!.AsArray().Count == 1, "IR 缺少关键帧动画");
+                    Require(style["before"]!["present"]!.GetValue<bool>(), "IR 缺少 ::before");
+                    Require(style["after"]!["inheritRadius"]!.GetValue<bool>(), "IR 缺少 ::after 继承圆角");
                 }
                 finally { Cleanup(dir); }
             });

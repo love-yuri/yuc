@@ -61,6 +61,7 @@ public sealed class TemplateHost {
     public Metadata Meta = null!;
     public Func<int, int, string, string?, string, bool> ReportFn = null!;
     public List<CssRule> ScopedRules = new();
+    public Dictionary<string, List<KeyframeBlock>> ScopedKeyframes = new();
     public int TemplateStart;
     private int _nodeCounter;
 
@@ -347,7 +348,7 @@ public sealed class TemplateCompiler {
         var parsed = ParseElementProps(el, scope, elementMeta, skip);
         var statics = parsed.StaticClasses;
         var dynamic = parsed.DynamicClasses.Select(d => (d.Key, d.When)).ToList();
-        var resolved = Styles.ResolveClasses(statics, dynamic, _host.ScopedRules, _host.Meta);
+        var resolved = Styles.ResolveClasses(statics, dynamic, _host.ScopedRules, _host.Meta, _host.ScopedKeyframes);
         foreach (string unknown in resolved.UnknownClasses) {
             var dyn = parsed.DynamicClasses.FirstOrDefault(d => d.Key == unknown);
             int offset = dyn is not null
@@ -374,7 +375,7 @@ public sealed class TemplateCompiler {
             );
         }
 
-        string[] unsupportedDynamic = ["direction", "alignItems", "justifyContent"];
+        string[] unsupportedDynamic = ["direction", "alignItems", "justifyContent", "overflow", "overflowX", "overflowY"];
         foreach (string key in unsupportedDynamic) {
             if (style.Dynamic.TryGetValue(key, out var rules) && rules.Count > 0) {
                 _host.Report(
@@ -446,7 +447,17 @@ public sealed class TemplateCompiler {
         }
 
         string? role = elementMeta.Native?.Kind ?? elementMeta.MarkupRole;
-        if (role == "container") {
+        bool scrollX = (style.Base.OverflowX ?? style.Base.Overflow) is "auto" or "scroll";
+        bool scrollY = (style.Base.OverflowY ?? style.Base.Overflow) is "auto" or "scroll";
+        if ((scrollX || scrollY) && role is not ("container" or "scroll")) {
+            _host.Report(locStart, locEnd, "滚动样式只能用于容器", "请把内容放进 ScrollArea 或 div");
+        }
+
+        if (role is "container" or "scroll") {
+            if (role == "scroll" && !scrollX && style.Base.OverflowY is null && style.Base.Overflow is null) {
+                scrollY = true;
+            }
+            node.Scroll = scrollX ? (scrollY ? "both" : "x") : scrollY ? "y" : null;
             node.Kind = "container";
             node.Direction = direction ?? "column";
             node.NeedsBorder = ShouldUseBorder(style);

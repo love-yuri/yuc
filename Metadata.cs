@@ -70,6 +70,8 @@ public sealed class MetadataMarkup {
 }
 
 public sealed class StylePropertyMeta {
+    public string? Key;
+    public string? Side;
     public bool Layout;
     public string Type = "";
     public List<string>? Values;
@@ -316,6 +318,8 @@ public static class MetadataLoader {
                 foreach ((string name, var value) in styleProps) {
                     if (value is JsonObject p) {
                         meta.Styles.Properties[name] = new StylePropertyMeta {
+                            Key = GetString(p, "key"),
+                            Side = GetString(p, "side"),
                             Type = GetString(p, "type") ?? "",
                             Values = ParseStringList(p["values"]),
                             Layout = GetBool(p, "layout") ?? false

@@ -20,6 +20,7 @@ public static class CppGenerator {
     private sealed class GenCtx {
         public string Receiver = "state"; // state | self
         public List<string> RowParams = new();
+        public List<string> EventParams = new();
     }
 
     private sealed class TplResult {
@@ -529,6 +530,67 @@ public static class CppGenerator {
             return ctx.Receiver == "self" ? "self->" : "";
         }
 
+        private static string Pad(int level)
+        {
+            return new string(' ', Math.Max(0, level) * 2);
+        }
+
+        private static string IndentAll(string text, int level)
+        {
+            if (level <= 0) {
+                return text;
+            }
+
+            string pad = Pad(level);
+            return string.Join("\n", text.Split('\n').Select(line => line.Length == 0 ? "" : pad + line));
+        }
+
+        private static string IndentTail(string text, int level)
+        {
+            if (level <= 0) {
+                return text;
+            }
+
+            string pad = Pad(level);
+            string[] parts = text.Split('\n');
+            return parts[0] + string.Concat(parts.Skip(1).Select(line => "\n" + (line.Length == 0 ? "" : pad + line)));
+        }
+
+        private static string Lines(params string[] lines)
+        {
+            return string.Join("\n", lines);
+        }
+
+        private static void AddChainPart(List<string> lines, int partIndent, string part)
+        {
+            string pad = Pad(partIndent);
+            string[] partLines = part.Split('\n');
+            lines.Add(pad + "." + partLines[0]);
+            for (int i = 1; i < partLines.Length; i++) {
+                string line = partLines[i];
+                lines.Add(line.Length == 0 ? "" : pad + line);
+            }
+        }
+
+        private static string Chain(string baseExpr, IEnumerable<string> parts)
+        {
+            var lines = new List<string> { baseExpr };
+            foreach (string part in parts) {
+                AddChainPart(lines, 1, part);
+            }
+
+            return string.Join("\n", lines);
+        }
+
+        private static string CallWithArg(string method, string arg)
+        {
+            if (!arg.Contains('\n')) {
+                return $"{method}({arg})";
+            }
+
+            return $"{method}(\n{IndentAll(arg, 1)}\n)";
+        }
+
         private string AppNamespace(string moduleName)
         {
             if (_meta.Modules.TryGetValue(moduleName, out var mod)) {
@@ -692,7 +754,10 @@ public static class CppGenerator {
             string nodeExpr = EmitNode(b.Root, new GenCtx { Receiver = "self" });
             lines.Add($"yuri::ui::dsl::Create {b.ClassName}::State::build(const std::shared_ptr<State> &self) {{");
             lines.Add("  return [self](yuri::ui::Widget &parent) -> yuri::ui::Widget * {");
-            lines.Add($"    return yuri::ui::dsl::mount_into(parent, {nodeExpr});");
+            lines.Add("    return yuri::ui::dsl::mount_into(");
+            lines.Add("      parent,");
+            lines.AddRange(IndentAll(nodeExpr, 3).Split('\n'));
+            lines.Add("    );");
             lines.Add("  };");
             lines.Add("}");
             lines.Add("");
@@ -1106,9 +1171,14 @@ public static class CppGenerator {
             return $"[{string.Join(", ", names)}]";
         }
 
-        private string Lambda(GenCtx ctx, string parameters, string body)
+        private static string Lambda(string parameters, string body)
         {
-            return $"{CaptureList(ctx)}({parameters}) {{ {body} }}";
+            // 让 C++ 只按值捕获实际使用的行变量，嵌套列表和延迟回调同样适用。
+            if (body.Contains('\n')) {
+                return $"[=]({parameters}) {{\n{IndentAll(body, 1)}\n}}";
+            }
+
+            return $"[=]({parameters}) {{ {body} }}";
         }
 
         private static string FormatRuleValue(string type, object? value)
@@ -1132,18 +1202,425 @@ public static class CppGenerator {
 
         private string DynamicValueCode(string type, string baseCode, List<DynamicStyleRule> rules, GenCtx ctx)
         {
-            string cases = string.Join(", ", rules.Select(rule =>
+            string cases = string.Join(",\n", rules.Select(rule =>
                 $"{{ {BoolExpression(rule.When, ctx)}, {FormatRuleValue(type, rule.Value)} }}"));
 
-            return $"yuri::ui::views::dynamic_value<{type}>({baseCode}, {{ {cases} }})";
+            return $"yuri::ui::views::dynamic_value<{type}>({baseCode}, {{\n{IndentAll(cases, 1)}\n}})";
+        }
+
+        private static bool IsRichStyle(IrNode node)
+        {
+            var style = node.Style;
+            var b = style.Base;
+            if (style.States.Count > 0 || style.Transitions.Count > 0 || style.Animations.Count > 0) {
+                return true;
+            }
+
+            if ((style.Before?.Present ?? false) || (style.After?.Present ?? false)) {
+                return true;
+            }
+
+            if (style.ReducedMotionDisableAnimation || style.ReducedMotionDisableTransition) {
+                return true;
+            }
+
+            if (b.Gradient is not null || b.Transform is not null || b.Brightness.HasValue ||
+                b.Opacity.HasValue) {
+                return true;
+            }
+
+            if (b.BoxShadows is { Count: > 0 }) {
+                return true;
+            }
+
+            if ((b.BorderWidth ?? 0) > 0) {
+                return true;
+            }
+
+            if ((node.Kind == "label" || node.Scroll is not null) &&
+                (b.Background.HasValue || b.Radius.HasValue || b.Padding is not null ||
+                 style.Dynamic.Keys.Any(key => key is "background" or "radius" or "padding"))) {
+                return true;
+            }
+
+            if ((b.OverflowX ?? b.Overflow) == "hidden" || (b.OverflowY ?? b.Overflow) == "hidden" || b.Cursor is not null || b.Display == "inline-flex") {
+                return true;
+            }
+
+            if (b.Position is "relative" or "absolute") {
+                return true;
+            }
+
+            return false;
+        }
+
+        private static string CppLength(LengthValue length)
+        {
+            return
+                $"yuri::ui::style::Length{{ .value = {FormatFloat(length.Value)}, .percent = {(length.Percent ? "true" : "false")} }}";
+        }
+
+        private static string CppTransform(TransformValue transform)
+        {
+            return
+                $"yuri::ui::style::Transform{{ .translate_x = {FormatFloat(transform.TranslateX)}, .translate_y = {FormatFloat(transform.TranslateY)}, .scale_x = {FormatFloat(transform.ScaleX)}, .scale_y = {FormatFloat(transform.ScaleY)}, .rotate = {FormatFloat(transform.Rotate)}, .skew_x = {FormatFloat(transform.SkewX)} }}";
+        }
+
+        private static string CppGradient(LinearGradientValue gradient)
+        {
+            string stops = string.Join(", ", gradient.Stops.Select(stop =>
+                $"yuri::graphics::GradientStop{{ .position = {FormatFloat(stop.Position)}, .color = {CppColor(stop.Color)} }}"));
+            return
+                $"yuri::ui::style::LinearGradient{{ .angle = {FormatFloat(gradient.Angle)}, .stops = {{ {stops} }} }}";
+        }
+
+        private static string CppShadows(List<BoxShadowValue> shadows)
+        {
+            string items = string.Join(", ", shadows.Select(shadow =>
+                $"yuri::ui::style::BoxShadow{{ .offset_x = {FormatFloat(shadow.OffsetX)}, .offset_y = {FormatFloat(shadow.OffsetY)}, .blur = {FormatFloat(shadow.Blur)}, .spread = {FormatFloat(shadow.Spread)}, .color = {CppColor(shadow.Color)} }}"));
+            return $"std::vector<yuri::ui::style::BoxShadow>{{ {items} }}";
+        }
+
+        private static string TransitionField(string property)
+        {
+            return property switch {
+                "transform" => "transform",
+                "box-shadow" => "box_shadow",
+                "filter" => "filter",
+                "background" => "background",
+                "border-color" => "border_color",
+                "opacity" => "opacity",
+                "radius" => "radius",
+                "left" => "left",
+                "right" => "right",
+                "top" => "top",
+                "bottom" => "bottom",
+                "width" => "width",
+                "height" => "height",
+                _ => ""
+            };
+        }
+
+        private static string CppTransition(TransitionValue timing)
+        {
+            return
+                $"yuri::ui::style::Transition{{ .duration_ms = {FormatFloat(timing.DurationMs)}, .delay_ms = {FormatFloat(timing.DelayMs)}, .easing = yuri::ui::animation::CubicBezier({FormatFloat(timing.X1)}, {FormatFloat(timing.Y1)}, {FormatFloat(timing.X2)}, {FormatFloat(timing.Y2)}) }}";
+        }
+
+        private static void EmitTransitions(
+            List<string> lines,
+            string target,
+            Dictionary<string, TransitionValue> transitions
+        )
+        {
+            foreach ((string property, TransitionValue timing) in transitions) {
+                string field = TransitionField(property);
+                if (field.Length == 0) {
+                    continue;
+                }
+
+                lines.Add($"{target}.{field} = {CppTransition(timing)};");
+            }
+        }
+
+        private static void EmitStateStyleCalls(List<string> lines, string target, StyleValues value)
+        {
+            if (value.Gradient is not null) {
+                lines.Add($"{target}.gradient({CppGradient(value.Gradient)});");
+            } else if (value.Background.HasValue) {
+                lines.Add($"{target}.background({CppColor(value.Background.Value)});");
+            }
+
+            if (value.Radius.HasValue) {
+                lines.Add($"{target}.radius({FormatFloat(value.Radius.Value)});");
+            }
+
+            if (value.BorderWidth.HasValue) {
+                uint color = value.BorderColor ?? 0xff000000u;
+                lines.Add($"{target}.border({CppColor(color)}, {FormatFloat(value.BorderWidth.Value)});");
+            } else if (value.BorderColor.HasValue) {
+                lines.Add($"{target}.border({CppColor(value.BorderColor.Value)}, 1.0f);");
+            }
+
+            if (value.Transform is not null) {
+                lines.Add($"{target}.transform({CppTransform(value.Transform)});");
+            }
+
+            if (value.BoxShadows is not null) {
+                lines.Add($"{target}.box_shadow({CppShadows(value.BoxShadows)});");
+            }
+
+            if (value.Brightness.HasValue) {
+                lines.Add($"{target}.brightness({FormatFloat(value.Brightness.Value)});");
+            }
+
+            if (value.Opacity.HasValue) {
+                lines.Add($"{target}.opacity({FormatFloat(value.Opacity.Value)});");
+            }
+
+            if (value.AnimationPlayState is not null) {
+                lines.Add(
+                    $"{target}.animation_paused({(value.AnimationPlayState == "paused" ? "true" : "false")});");
+            }
+
+            if (value.TransitionDurationMs.HasValue) {
+                lines.Add($"{target}.transition_duration_override({FormatFloat(value.TransitionDurationMs.Value)});");
+            }
+
+            if (value.TransitionDelayMs.HasValue) {
+                lines.Add($"{target}.transition_delay_override({FormatFloat(value.TransitionDelayMs.Value)});");
+            }
+
+            if (value.LeftValue is not null) {
+                lines.Add($"{target}.position_left({CppLength(value.LeftValue)});");
+            }
+
+            if (value.RightValue is not null) {
+                lines.Add($"{target}.position_right({CppLength(value.RightValue)});");
+            }
+
+            if (value.TopValue is not null) {
+                lines.Add($"{target}.position_top({CppLength(value.TopValue)});");
+            }
+
+            if (value.BottomValue is not null) {
+                lines.Add($"{target}.position_bottom({CppLength(value.BottomValue)});");
+            }
+
+            if (value.WidthLength is not null) {
+                lines.Add($"{target}.width({CppLength(value.WidthLength)});");
+            }
+
+            if (value.HeightLength is not null) {
+                lines.Add($"{target}.height({CppLength(value.HeightLength)});");
+            }
+        }
+
+        private static void EmitDecorationCalls(
+            List<string> lines,
+            string kind,
+            DecorationStyleValue decoration
+        )
+        {
+            lines.Add("{");
+            lines.Add($"  auto &deco = style.{kind}_decoration;");
+            lines.Add($"  deco.present = {(decoration.Present ? "true" : "false")};");
+            lines.Add($"  deco.inherit_radius = {(decoration.InheritRadius ? "true" : "false")};");
+            var body = new List<string>();
+            EmitStateStyleCalls(body, "deco.base", decoration.Base);
+            EmitTransitions(body, "deco.transitions", decoration.Transitions);
+            foreach ((string state, StyleValues stateValue) in decoration.States) {
+                string target = state switch {
+                    "hover" => "deco.hover",
+                    "active" => "deco.active",
+                    "disabled" => "deco.disabled",
+                    _ => ""
+                };
+                if (target.Length == 0) {
+                    continue;
+                }
+
+                EmitStateStyleCalls(body, target, stateValue);
+            }
+
+            foreach (string line in body) {
+                lines.Add("  " + line);
+            }
+
+            lines.Add("}");
+        }
+
+        private static void EmitAnimationCalls(
+            List<string> lines,
+            AnimationValue animation,
+            int index
+        )
+        {
+            string name = $"animation_{index}";
+            lines.Add($"auto {name} = yuri::ui::style::Animation{{}};");
+            lines.Add($"{name}.active = true;");
+            lines.Add($"{name}.duration_ms = {FormatFloat(animation.DurationMs)};");
+            lines.Add($"{name}.delay_ms = {FormatFloat(animation.DelayMs)};");
+            lines.Add($"{name}.iterations = {animation.Iterations};");
+            lines.Add(
+                $"{name}.easing = yuri::ui::animation::CubicBezier({FormatFloat(animation.X1)}, {FormatFloat(animation.Y1)}, {FormatFloat(animation.X2)}, {FormatFloat(animation.Y2)});");
+            foreach (KeyframeValue frame in animation.Frames) {
+                var fields = new List<string> { $".offset = {FormatFloat(frame.Offset)}" };
+                if (frame.Style.Transform is not null) {
+                    fields.Add(
+                        $".transform = std::optional<yuri::ui::style::Transform>({CppTransform(frame.Style.Transform)})");
+                }
+
+                if (frame.Style.Opacity.HasValue) {
+                    fields.Add($".opacity = std::optional<float>({FormatFloat(frame.Style.Opacity.Value)})");
+                }
+
+                if (frame.Style.Brightness.HasValue) {
+                    fields.Add(
+                        $".brightness = std::optional<float>({FormatFloat(frame.Style.Brightness.Value)})");
+                }
+
+                lines.Add($"{name}.frames.push_back(yuri::ui::style::Keyframe{{ {string.Join(", ", fields)} }});");
+            }
+
+            lines.Add($"style.add_animation(std::move({name}));");
+        }
+
+        private string BuildStyleExpr(IrNode node)
+        {
+            var style = node.Style;
+            var b = style.Base;
+            var lines = new List<string>();
+            EmitStateStyleCalls(lines, "style.normal()", b);
+
+            if (b.Padding is not null) {
+                double[] p = b.Padding;
+                lines.Add(
+                    $"style.padding(yuri::ui::layout::Insets{{ {FormatFloat(p[0])}, {FormatFloat(p[1])}, {FormatFloat(p[2])}, {FormatFloat(p[3])} }});");
+            }
+
+            if ((b.OverflowX ?? b.Overflow) == "hidden" || (b.OverflowY ?? b.Overflow) == "hidden") {
+                lines.Add("style.overflow_hidden(true);");
+            }
+
+            if (b.Cursor is not null) {
+                string cursor = b.Cursor switch {
+                    "pointer" => "cursor_pointer",
+                    "text" => "cursor_text",
+                    "move" => "cursor_move",
+                    "not-allowed" => "cursor_not_allowed",
+                    _ => "cursor_default"
+                };
+                lines.Add($"style.{cursor}();");
+            }
+
+            if (node.Kind != "container") {
+                string? horizontal = b.JustifyContent switch {
+                    "center" => "Center",
+                    "flex-end" => "Right",
+                    _ => null
+                };
+                string? vertical = b.AlignItems switch {
+                    "center" => "Center",
+                    "flex-start" => "Top",
+                    "flex-end" => "Bottom",
+                    _ => null
+                };
+                if (horizontal is not null) {
+                    lines.Add($"style.justify(yuri::ui::layout::HorizontalAlignment::{horizontal});");
+                }
+
+                if (vertical is not null) {
+                    lines.Add($"style.align(yuri::ui::layout::VerticalAlignment::{vertical});");
+                }
+            }
+
+            EmitTransitions(lines, "style.transitions", style.Transitions);
+            foreach ((string state, StyleValues stateValue) in style.States) {
+                string target = state switch {
+                    "hover" => "style.hover()",
+                    "active" => "style.active()",
+                    "disabled" => "style.disabled()",
+                    _ => ""
+                };
+                if (target.Length == 0) {
+                    continue;
+                }
+
+                var stateLines = new List<string>();
+                EmitStateStyleCalls(stateLines, target, stateValue);
+                lines.AddRange(stateLines);
+            }
+
+            if (style.ReducedMotionDisableAnimation) {
+                lines.Add("style.disable_animation_on_reduced_motion(true);");
+            }
+
+            if (style.ReducedMotionDisableTransition) {
+                lines.Add("style.disable_transition_on_reduced_motion(true);");
+            }
+
+            if (style.Before is not null && style.Before.Present) {
+                EmitDecorationCalls(lines, "before", style.Before);
+            }
+
+            if (style.After is not null && style.After.Present) {
+                EmitDecorationCalls(lines, "after", style.After);
+            }
+
+            for (int i = 0; i < style.Animations.Count; i++) {
+                EmitAnimationCalls(lines, style.Animations[i], i);
+            }
+
+            string body = string.Join("\n", lines);
+            return
+                $"yuri::ui::style::build_style([](yuri::ui::style::Style &style) {{\n{IndentAll(body, 1)}\n}})";
+        }
+
+        private void AppendStyleBindings(List<string> parts, ResolvedStyle style, GenCtx ctx)
+        {
+            void Bind(string key, string type, object? fallback, string setter)
+            {
+                if (!style.Dynamic.TryGetValue(key, out var rules) || rules.Count == 0) {
+                    return;
+                }
+
+                string expression = DynamicValueCode(type, FormatRuleValue(type, fallback), rules, ctx);
+                string body = Lines(
+                    "auto &box = static_cast<yuri::ui::style::StyleBox &>(widget);",
+                    $"auto expression = {expression};",
+                    "return expression.bind([&box](const auto &value) {",
+                    "  auto spec = box.style();",
+                    $"  spec.{setter}(value);",
+                    "  box.set_style(spec);",
+                    "});");
+                parts.Add($"bind({Lambda("yuri::ui::Widget &widget", body)})");
+            }
+
+            Bind("background", "yuri::graphics::Color", style.Base.Background, "normal().background");
+            Bind("radius", "float", style.Base.Radius, "normal().radius");
+            Bind("padding", "yuri::ui::layout::Insets", style.Base.Padding, "padding");
         }
 
         private string EmitNode(IrNode node, GenCtx ctx)
         {
+            if (IsRichStyle(node)) {
+                string inner = node.Kind switch {
+                    "container" => EmitContainer(node, ctx, true),
+                    "label" => EmitLabel(node, ctx, true),
+                    "button" => EmitButton(node, ctx, true),
+                    _ => "yuri::ui::dsl::VBox()"
+                };
+                string styleExpr = BuildStyleExpr(node);
+                var wrapperParts = new List<string>();
+                AppendCommonAttrs(wrapperParts, node, ctx);
+                if (node.Kind is "label" or "container") {
+                    AppendStyleBindings(wrapperParts, node.Style, ctx);
+                }
+                if (node.Style.Base.Display == "inline-flex" && !node.Attrs.ContainsKey("width")) {
+                    wrapperParts.Add("halignment(yuri::ui::layout::HorizontalAlignment::Left)");
+                    wrapperParts.Add("valignment(yuri::ui::layout::VerticalAlignment::Top)");
+                }
+
+                var richLines = new List<string> {
+                    "yuri::ui::dsl::custom(",
+                    "  yuri::ui::views::style_wrap("
+                };
+                richLines.AddRange(IndentAll(styleExpr + ",", 2).Split('\n'));
+                richLines.AddRange(IndentAll(inner, 2).Split('\n'));
+                richLines.Add("  )");
+                richLines.Add(")");
+                foreach (string part in wrapperParts) {
+                    AddChainPart(richLines, 1, part);
+                }
+
+                return string.Join("\n", richLines);
+            }
+
             return node.Kind switch {
-                "container" => EmitContainer(node, ctx),
-                "label" => EmitLabel(node, ctx),
-                "button" => EmitButton(node, ctx),
+                "container" => EmitContainer(node, ctx, false),
+                "label" => EmitLabel(node, ctx, false),
+                "button" => EmitButton(node, ctx, false),
                 "component" => EmitComponent(node, ctx),
                 "branch" => EmitBranch(node, ctx),
                 "list" => EmitList(node, ctx),
@@ -1230,8 +1707,18 @@ public static class CppGenerator {
 
             if (style.Dynamic.TryGetValue("margin", out var marginRules) && marginRules.Count > 0) {
                 double[] baseMargin = baseStyle.Margin ?? [0, 0, 0, 0];
+                string marginCode = DynamicValueCode(
+                    "yuri::ui::layout::Insets",
+                    FormatRuleValue("yuri::ui::layout::Insets", baseMargin),
+                    marginRules,
+                    ctx
+                );
                 parts.Add(
-                    $"bind({Lambda(ctx, "yuri::ui::Widget &widget", $"auto expr = {DynamicValueCode("yuri::ui::layout::Insets", FormatRuleValue("yuri::ui::layout::Insets", baseMargin), marginRules, ctx)}; return expr.bind([&widget](const yuri::ui::layout::Insets &value) {{ widget.set_margin(value); }});")})"
+                    $"bind({Lambda("yuri::ui::Widget &widget", Lines(
+                        $"auto expr = {marginCode};",
+                        "return expr.bind([&widget](const yuri::ui::layout::Insets &value) {",
+                        "  widget.set_margin(value);",
+                        "});"))})"
                 );
             }
 
@@ -1268,11 +1755,11 @@ public static class CppGenerator {
                             ? $"std::optional<float>({FormatFloat(baseValue.Value)})"
                             : "std::optional<float>(std::nullopt)";
 
-                        string cases = string.Join(", ", rules.Select(rule =>
+                        string cases = string.Join(",\n", rules.Select(rule =>
                             $"{{ {BoolExpression(rule.When, ctx)}, std::optional<float>({FormatFloat(ToDouble(rule.Value))}) }}"));
 
                         parts.Add(
-                            $"{method}(yuri::ui::views::dynamic_value<std::optional<float>>({baseOpt}, {{ {cases} }}))");
+                            $"{method}(yuri::ui::views::dynamic_value<std::optional<float>>({baseOpt}, {{\n{IndentAll(cases, 1)}\n}}))");
                     } else {
                         string baseCode = FormatFloat(baseValue ?? 0);
                         parts.Add($"{method}({DynamicValueCode("float", baseCode, rules, ctx)})");
@@ -1389,20 +1876,50 @@ public static class CppGenerator {
             };
         }
 
-        private string EmitContainer(IrNode node, GenCtx ctx)
+        private string EmitContainer(IrNode node, GenCtx ctx, bool rich)
+        {
+            if (node.Scroll is not null) {
+                var viewport = new List<string>();
+                if (node.Scroll != "y") {
+                    string axes = node.Scroll == "x" ? "Horizontal" : "Both";
+                    viewport.Add($"axes(yuri::ui::components::ScrollAxes::{axes})");
+                }
+
+                if (node.Attrs.TryGetValue("reset-key", out var resetKey) && resetKey.Expr is not null) {
+                    var key = EmitTpl(resetKey.Expr, ctx);
+                    if (key.Reactive) {
+                        viewport.Add($"reset_key(yuri::ui::views::value_expression({key.Code}))");
+                    }
+                }
+
+                if (!rich) {
+                    AppendCommonAttrs(viewport, node, ctx);
+                }
+
+                return FormatBuilder("yuri::ui::dsl::ScrollArea()", viewport, [EmitBox(node, ctx, rich)]);
+            }
+
+            return EmitBox(node, ctx, rich);
+        }
+
+        private string EmitBox(IrNode node, GenCtx ctx, bool rich)
         {
             var style = node.Style;
             string direction = node.Direction ?? style.Base.Direction ?? "column";
             node.Attrs.TryGetValue("padding", out var paddingAttr);
+            if (rich) {
+                paddingAttr = null;
+            }
+
             bool paddingAttrStatic = paddingAttr?.HasStatic == true;
             bool paddingAttrBound = paddingAttr?.Expr is not null && paddingAttr.Expr is not LiteralExpr;
             var dynamicPadding = paddingAttrStatic
                 ? new List<DynamicStyleRule>()
-                : style.Dynamic.TryGetValue("padding", out var paddingRules)
+                : !rich && style.Dynamic.TryGetValue("padding", out var paddingRules)
                     ? paddingRules
                     : new List<DynamicStyleRule>();
 
-            bool useBorder = node.NeedsBorder == true || dynamicPadding.Count > 0 || paddingAttrBound;
+            bool useBorder = !rich && (node.NeedsBorder == true || dynamicPadding.Count > 0 || paddingAttrBound);
             var boxParts = new List<string>();
 
             node.Attrs.TryGetValue("spacing", out var spacingAttr);
@@ -1417,9 +1934,12 @@ public static class CppGenerator {
                 var tpl = EmitTpl(spacingAttr!.Expr!, ctx);
                 if (tpl.Reactive) {
                     gapBinding = Lambda(
-                        ctx,
                         "yuri::ui::Widget &widget",
-                        $"auto expr = {NumericExpression(tpl)}; return expr.bind([&widget](const double value) {{ yuri::ui::views::set_spacing(widget, static_cast<float>(value)); }});"
+                        Lines(
+                            $"auto expr = {NumericExpression(tpl)};",
+                            "return expr.bind([&widget](const double value) {",
+                            "  yuri::ui::views::set_spacing(widget, static_cast<float>(value));",
+                            "});")
                     );
                 } else {
                     baseGap = null;
@@ -1433,9 +1953,12 @@ public static class CppGenerator {
                 style.Dynamic.TryGetValue("gap", out var gapRules) && gapRules.Count > 0) {
                 double baseValue = baseGap ?? 0;
                 gapBinding = Lambda(
-                    ctx,
                     "yuri::ui::Widget &widget",
-                    $"auto expr = {DynamicValueCode("float", FormatFloat(baseValue), gapRules, ctx)}; return expr.bind([&widget](const double value) {{ yuri::ui::views::set_spacing(widget, static_cast<float>(value)); }});"
+                    Lines(
+                        $"auto expr = {DynamicValueCode("float", FormatFloat(baseValue), gapRules, ctx)};",
+                        "return expr.bind([&widget](const double value) {",
+                        "  yuri::ui::views::set_spacing(widget, static_cast<float>(value));",
+                        "});")
                 );
             }
 
@@ -1491,7 +2014,13 @@ public static class CppGenerator {
                     var tpl = EmitTpl(paddingAttr!.Expr!, ctx);
                     if (tpl.Reactive) {
                         borderParts.Add(
-                            $"bind({Lambda(ctx, "yuri::ui::Widget &widget", $"auto *const border = static_cast<yuri::ui::components::Border *>(&widget); auto expr = {NumericExpression(tpl)}; return expr.bind([border](const double value) {{ const auto v = static_cast<float>(value); border->set_padding(yuri::ui::layout::Insets(v)); }});")})"
+                            $"bind({Lambda("yuri::ui::Widget &widget", Lines(
+                                "auto *const border = static_cast<yuri::ui::components::Border *>(&widget);",
+                                $"auto expr = {NumericExpression(tpl)};",
+                                "return expr.bind([border](const double value) {",
+                                "  const auto v = static_cast<float>(value);",
+                                "  border->set_padding(yuri::ui::layout::Insets(v));",
+                                "});"))})"
                         );
                     } else {
                         borderParts.Add($"padding(static_cast<float>({tpl.Code}))");
@@ -1499,19 +2028,31 @@ public static class CppGenerator {
                 } else if (dynamicPadding.Count > 0) {
                     double[] baseValue = basePadding ?? [0, 0, 0, 0];
                     borderParts.Add(
-                        $"bind({Lambda(ctx, "yuri::ui::Widget &widget", $"auto *const border = static_cast<yuri::ui::components::Border *>(&widget); auto expr = {DynamicValueCode("yuri::ui::layout::Insets", FormatRuleValue("yuri::ui::layout::Insets", baseValue), dynamicPadding, ctx)}; return expr.bind([border](const yuri::ui::layout::Insets &value) {{ border->set_padding(value); }});")})"
+                        $"bind({Lambda("yuri::ui::Widget &widget", Lines(
+                            "auto *const border = static_cast<yuri::ui::components::Border *>(&widget);",
+                            $"auto expr = {DynamicValueCode("yuri::ui::layout::Insets", FormatRuleValue("yuri::ui::layout::Insets", baseValue), dynamicPadding, ctx)};",
+                            "return expr.bind([border](const yuri::ui::layout::Insets &value) {",
+                            "  border->set_padding(value);",
+                            "});"))})"
                     );
                 } else if (basePadding is not null) {
                     borderParts.Add(
                         $"padding(yuri::ui::layout::Insets{{ {FormatFloat(basePadding[0])}, {FormatFloat(basePadding[1])}, {FormatFloat(basePadding[2])}, {FormatFloat(basePadding[3])} }})");
                 }
 
-                AppendCommonAttrs(borderParts, node, ctx);
-                var boxExpr = $"{boxCtor}{string.Concat(boxParts.Select(p => "." + p))}({string.Join(", ", children)})";
-                return $"yuri::ui::dsl::Border(){string.Concat(borderParts.Select(p => "." + p))}({boxExpr})";
+                if (!rich && node.Scroll is null) {
+                    AppendCommonAttrs(borderParts, node, ctx);
+                }
+
+                if (children.Count == 0 && boxParts.Count == 0) {
+                    return Chain("yuri::ui::dsl::Border()", borderParts);
+                }
+
+                string boxExpr = FormatBuilder(boxCtor, boxParts, children);
+                return FormatBuilder("yuri::ui::dsl::Border()", borderParts, new List<string> { boxExpr });
             } else {
                 var boxAllParts = new List<string>(boxParts);
-                double[]? basePadding = style.Base.Padding;
+                double[]? basePadding = rich ? null : style.Base.Padding;
                 if (paddingAttr?.HasStatic == true) {
                     double p = ToDouble(paddingAttr.Static);
                     basePadding = [p, p, p, p];
@@ -1521,7 +2062,12 @@ public static class CppGenerator {
                     var tpl = EmitTpl(paddingAttr!.Expr!, ctx);
                     if (tpl.Reactive) {
                         boxAllParts.Add(
-                            $"bind({Lambda(ctx, "yuri::ui::Widget &widget", $"auto expr = {NumericExpression(tpl)}; return expr.bind([&widget](const double value) {{ const auto v = static_cast<float>(value); yuri::ui::views::set_box_padding(widget, v); }});")})"
+                            $"bind({Lambda("yuri::ui::Widget &widget", Lines(
+                                $"auto expr = {NumericExpression(tpl)};",
+                                "return expr.bind([&widget](const double value) {",
+                                "  const auto v = static_cast<float>(value);",
+                                "  yuri::ui::views::set_box_padding(widget, v);",
+                                "});"))})"
                         );
                     } else {
                         boxAllParts.Add($"padding(static_cast<float>({tpl.Code}))");
@@ -1531,9 +2077,39 @@ public static class CppGenerator {
                         $"padding(yuri::ui::layout::Insets{{ {FormatFloat(basePadding[0])}, {FormatFloat(basePadding[1])}, {FormatFloat(basePadding[2])}, {FormatFloat(basePadding[3])} }})");
                 }
 
-                AppendCommonAttrs(boxAllParts, node, ctx);
-                return $"{boxCtor}{string.Concat(boxAllParts.Select(p => "." + p))}({string.Join(", ", children)})";
+                if (!rich && node.Scroll is null) {
+                    AppendCommonAttrs(boxAllParts, node, ctx);
+                }
+
+                return FormatBuilder(boxCtor, boxAllParts, children);
             }
+        }
+
+        private static string FormatBuilder(string baseExpr, List<string> parts, List<string> children)
+        {
+            var lines = new List<string> { baseExpr };
+            foreach (string part in parts) {
+                AddChainPart(lines, 1, part);
+            }
+
+            if (children.Count == 0) {
+                lines[^1] += "()";
+                return string.Join("\n", lines);
+            }
+
+            int openIndent = parts.Count > 0 ? 1 : 0;
+            lines[^1] += "(";
+            for (int i = 0; i < children.Count; i++) {
+                string child = IndentAll(children[i], openIndent + 1);
+                if (i < children.Count - 1) {
+                    child += ",";
+                }
+
+                lines.AddRange(child.Split('\n'));
+            }
+
+            lines.Add(Pad(openIndent) + ")");
+            return string.Join("\n", lines);
         }
 
         private static string NumericExpression(TplResult tpl)
@@ -1545,7 +2121,7 @@ public static class CppGenerator {
             return $"yuri::ui::views::constant<double>(static_cast<double>({tpl.Code}))";
         }
 
-        private string EmitLabel(IrNode node, GenCtx ctx)
+        private string EmitLabel(IrNode node, GenCtx ctx, bool rich)
         {
             var parts = new List<string>();
             string textArg = EmitTextArgument(node, ctx);
@@ -1607,8 +2183,26 @@ public static class CppGenerator {
                 parts.Add($"role(yuri::ui::components::LabelRole::{role})");
             }
 
-            AppendCommonAttrs(parts, node, ctx);
-            return baseExpr + string.Concat(parts.Select(p => "." + p));
+            if (style.Base.FontWeight == "bold") {
+                parts.Add("bold(true)");
+            } else if (style.Base.FontWeight == "normal") {
+                parts.Add("bold(false)");
+            }
+
+            if (style.Base.LetterSpacing.HasValue) {
+                parts.Add($"letter_spacing({FormatFloat(style.Base.LetterSpacing.Value)})");
+            }
+
+            if (rich &&
+                (style.Base.JustifyContent == "center" || style.Base.AlignItems == "center")) {
+                parts.Add("content_align(yuri::ui::layout::Alignment::Center)");
+            }
+
+            if (!rich) {
+                AppendCommonAttrs(parts, node, ctx);
+            }
+
+            return Chain(baseExpr, parts);
         }
 
         private string EmitTextArgument(IrNode node, GenCtx ctx)
@@ -1668,7 +2262,7 @@ public static class CppGenerator {
             return ("\"\"", "");
         }
 
-        private string EmitButton(IrNode node, GenCtx ctx)
+        private string EmitButton(IrNode node, GenCtx ctx, bool rich)
         {
             (string ctor, string textSuffix) = EmitTextArgumentInner(node, ctx);
             node.Attrs.TryGetValue("variant", out var variantAttr);
@@ -1700,84 +2294,46 @@ public static class CppGenerator {
                 style.Base.Padding is not null;
 
             if (hasDynamicAppearance) {
-                const string ns = "yuri::ui::views";
-                var body = new List<string> {
-                    "auto &button = static_cast<yuri::ui::components::Button &>(widget);",
-                    "struct AppearanceState {",
-                    "  std::optional<yuri::graphics::Color> background;",
-                    "  std::optional<yuri::graphics::Color> foreground;",
-                    "  std::optional<float> radius;",
-                    "  std::optional<float> font_size;",
-                    "  std::optional<yuri::ui::layout::Insets> padding;",
-                    "};",
-                    "auto state = std::make_shared<AppearanceState>();",
-                    "yuri::Scope scope;",
-                    $"auto refresh = [&button, state]() {{ button.set_variant(button.variant()); {ns}::ButtonAppearance appearance; appearance.background = state->background; appearance.foreground = state->foreground; appearance.radius = state->radius; appearance.font_size = state->font_size; appearance.padding = state->padding; if (appearance.background || appearance.foreground || appearance.radius || appearance.font_size || appearance.padding) {ns}::apply_button_appearance(button, appearance); }};"
-                };
-
-                void BindDynamic(string field, string typeCpp, string? baseValue, List<DynamicStyleRule> rules,
-                    string name)
+                // 多个字段可以引用同一条 :class 条件。只求值一次，仍按每个字段的原优先级应用。
+                var conditions = new List<string>();
+                var assignments = new List<string>();
+                void AddField(string name, string type, object? initial, List<DynamicStyleRule>? rules)
                 {
-                    var optionalCpp = $"std::optional<{typeCpp}>";
-                    string baseArg = baseValue is not null
-                        ? $"{optionalCpp}({baseValue})"
-                        : $"{optionalCpp}(std::nullopt)";
+                    if (initial is not null) {
+                        assignments.Add($"result.{name} = {FormatRuleValue(type, initial)};");
+                    }
 
-                    string cases = string.Join(", ", rules.Select(rule =>
-                        $"{{ {BoolExpression(rule.When, ctx)}, {optionalCpp}({FormatRuleValue(typeCpp, rule.Value)}) }}"));
+                    foreach (var rule in rules ?? []) {
+                        string condition = BoolExpression(rule.When, ctx);
+                        int index = conditions.IndexOf(condition);
+                        if (index < 0) {
+                            index = conditions.Count;
+                            conditions.Add(condition);
+                        }
 
-                    body.Add($"auto {name} = yuri::ui::views::dynamic_value<{optionalCpp}>({baseArg}, {{ {cases} }});");
-                    body.Add(
-                        $"scope.append({name}.bind([state, refresh](const {optionalCpp} &value) {{ state->{field} = value; refresh(); }}));");
+                        assignments.Add($"if (active[{index}]) result.{name} = {FormatRuleValue(type, rule.Value)};");
+                    }
                 }
 
-                if (bgDyn is not null && bgDyn.Count > 0) {
-                    BindDynamic("background", "yuri::graphics::Color",
-                        style.Base.Background.HasValue ? CppColor(style.Base.Background.Value) : null,
-                        bgDyn, "bg_expr");
-                } else if (style.Base.Background.HasValue) {
-                    body.Add($"state->background = {CppColor(style.Base.Background.Value)};");
-                }
+                AddField("background", "yuri::graphics::Color", style.Base.Background, bgDyn);
+                AddField("foreground", "yuri::graphics::Color", style.Base.Color, colorDyn);
+                AddField("radius", "float", style.Base.Radius, radiusDyn);
+                AddField("font_size", "float", style.Base.FontSize, fontSizeDyn);
+                AddField("padding", "yuri::ui::layout::Insets", style.Base.Padding, paddingDyn);
 
-                if (colorDyn is not null && colorDyn.Count > 0) {
-                    BindDynamic("foreground", "yuri::graphics::Color",
-                        style.Base.Color.HasValue ? CppColor(style.Base.Color.Value) : null,
-                        colorDyn, "fg_expr");
-                } else if (style.Base.Color.HasValue) {
-                    body.Add($"state->foreground = {CppColor(style.Base.Color.Value)};");
-                }
-
-                if (radiusDyn is not null && radiusDyn.Count > 0) {
-                    BindDynamic("radius", "float",
-                        style.Base.Radius.HasValue ? FormatFloat(style.Base.Radius.Value) : null,
-                        radiusDyn, "radius_expr");
-                } else if (style.Base.Radius.HasValue) {
-                    body.Add($"state->radius = {FormatFloat(style.Base.Radius.Value)};");
-                }
-
-                if (fontSizeDyn is not null && fontSizeDyn.Count > 0) {
-                    BindDynamic("font_size", "float",
-                        style.Base.FontSize.HasValue ? FormatFloat(style.Base.FontSize.Value) : null,
-                        fontSizeDyn, "font_expr");
-                } else if (style.Base.FontSize.HasValue) {
-                    body.Add($"state->font_size = {FormatFloat(style.Base.FontSize.Value)};");
-                }
-
-                if (paddingDyn is not null && paddingDyn.Count > 0) {
-                    BindDynamic("padding", "yuri::ui::layout::Insets",
-                        style.Base.Padding is not null
-                            ? FormatRuleValue("yuri::ui::layout::Insets", style.Base.Padding)
-                            : null,
-                        paddingDyn, "padding_expr");
-                } else if (style.Base.Padding is not null) {
-                    double[] p = style.Base.Padding;
-                    body.Add(
-                        $"state->padding = yuri::ui::layout::Insets{{ {FormatFloat(p[0])}, {FormatFloat(p[1])}, {FormatFloat(p[2])}, {FormatFloat(p[3])} }};");
-                }
-
-                body.Add("refresh();");
-                body.Add("return scope;");
-                parts.Add($"bind({Lambda(ctx, "yuri::ui::Widget &widget", string.Join(" ", body))})");
+                string body = Lines(
+                    "return yuri::ui::views::bind_button_appearance(",
+                    "  static_cast<yuri::ui::components::Button &>(widget),",
+                    "  std::array{",
+                    IndentAll(string.Join(",\n", conditions), 2),
+                    "  },",
+                    "  [](const auto &active) {",
+                    "    yuri::ui::views::ButtonAppearance result;",
+                    IndentAll(string.Join("\n", assignments), 2),
+                    "    return result;",
+                    "  }",
+                    ");");
+                parts.Add($"bind({Lambda("yuri::ui::Widget &widget", body)})");
             } else if (hasBaseAppearance) {
                 var fields = new List<string>();
                 if (style.Base.Background.HasValue) {
@@ -1796,24 +2352,32 @@ public static class CppGenerator {
                     fields.Add($".font_size = {FormatFloat(style.Base.FontSize.Value)}");
                 }
 
-                if (style.Base.Padding is not null) {
+                if (!rich && style.Base.Padding is not null) {
                     double[] p = style.Base.Padding;
                     fields.Add(
                         $".padding = yuri::ui::layout::Insets{{ {FormatFloat(p[0])}, {FormatFloat(p[1])}, {FormatFloat(p[2])}, {FormatFloat(p[3])} }}");
                 }
 
+                if (rich) {
+                    fields.RemoveAll(field => field.StartsWith(".background =", StringComparison.Ordinal));
+                    fields.Insert(0, ".background = 0x00000000u");
+                }
+
                 parts.Add(
-                    $"bind({Lambda(ctx, "yuri::ui::Widget &widget", $"yuri::ui::views::apply_button_appearance(static_cast<yuri::ui::components::Button &>(widget), yuri::ui::views::ButtonAppearance{{ {string.Join(", ", fields)} }}); return yuri::Scope{{}};")})"
+                    $"bind({Lambda("yuri::ui::Widget &widget", Lines(
+                        $"yuri::ui::views::apply_button_appearance(static_cast<yuri::ui::components::Button &>(widget), yuri::ui::views::ButtonAppearance{{ {string.Join(", ", fields)} }});",
+                        "return yuri::Scope{};"))})"
                 );
             }
 
-            AppendCommonAttrs(parts, node, ctx);
+            if (!rich) {
+                AppendCommonAttrs(parts, node, ctx);
+            }
             if (node.Events.TryGetValue("click", out var click)) {
-                string call = EmitValue(click, ctx);
-                parts.Add($"on_click({Lambda(ctx, "", $"{call};")})");
+                parts.Add($"on_click({Lambda("", EmitEffect(click, ctx))})");
             }
 
-            return $"yuri::ui::dsl::Button({ctor}{variant}){string.Concat(parts.Select(p => "." + p))}";
+            return Chain($"yuri::ui::dsl::Button({ctor}{variant})", parts);
         }
 
         private string CoerceToType(string code, TsType type)
@@ -1869,20 +2433,56 @@ public static class CppGenerator {
                 }
 
                 string field = EmitFieldForComponent(emit.Name);
-                string call = EmitValue(handler, ctx);
+                var paramNames = new List<string>();
                 string args = string.Join(", ", emit.Args.Select((t, i) => {
                     string cpp = CppType(t);
                     string pass = t.Kind is TypeKind.Object or TypeKind.Array ? $"const {cpp} &" : cpp;
                     string paramName = SanitizeIdent(Regex.Replace(emit.Name, "[^A-Za-z0-9_]", "_")) + "_" + i;
+                    paramNames.Add(paramName);
                     return $"{pass} {paramName}";
                 }));
+                var eventCtx = new GenCtx {
+                    Receiver = ctx.Receiver,
+                    RowParams = ctx.RowParams,
+                    EventParams = paramNames
+                };
+                string call = EmitEffect(handler, eventCtx);
 
-                eventParts.Add($".{field} = {Lambda(ctx, args, $"{call};")}");
+                eventParts.Add($".{field} = {Lambda(args, call)}");
             }
 
-            var propsArg = $"{qualified}Props{{ {string.Join(", ", propsParts)} }}";
-            var eventsArg = $"{qualified}Events{{ {string.Join(", ", eventParts)} }}";
-            return $"{qualified}({propsArg}, {eventsArg}).create()";
+            var lines = new List<string> { $"{qualified}(" };
+            var propLines = FormatStructInitializer($"{qualified}Props", propsParts, 1);
+            propLines[^1] += ",";
+            lines.AddRange(propLines);
+            lines.AddRange(FormatStructInitializer($"{qualified}Events", eventParts, 1));
+            lines.Add(").create()");
+            return string.Join("\n", lines);
+        }
+
+        private static List<string> FormatStructInitializer(string typeName, List<string> fields, int indent)
+        {
+            var lines = new List<string>();
+            if (fields.Count == 0) {
+                lines.Add(Pad(indent) + $"{typeName}{{}}");
+                return lines;
+            }
+
+            lines.Add(Pad(indent) + $"{typeName}{{");
+            for (int i = 0; i < fields.Count; i++) {
+                string[] fieldLines = fields[i].Split('\n');
+                lines.Add(Pad(indent + 1) + fieldLines[0]);
+                for (int j = 1; j < fieldLines.Length; j++) {
+                    lines.Add(fieldLines[j].Length == 0 ? "" : Pad(indent + 1) + fieldLines[j]);
+                }
+
+                if (i < fields.Count - 1) {
+                    lines[^1] += ",";
+                }
+            }
+
+            lines.Add(Pad(indent) + "}");
+            return lines;
         }
 
         private string EmitBranch(IrNode node, GenCtx ctx)

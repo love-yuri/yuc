@@ -173,6 +173,9 @@ public static class IrJson {
             AddNode(array, new JsonObject {
                 ["className"] = rule.ClassName,
                 ["layer"] = rule.Layer,
+                ["state"] = rule.State,
+                ["pseudo"] = rule.Pseudo,
+                ["reducedMotion"] = rule.ReducedMotion,
                 ["order"] = rule.Order,
                 ["declarations"] = declarations
             });
@@ -473,6 +476,10 @@ public static class IrJson {
             obj["needsBorder"] = node.NeedsBorder.Value;
         }
 
+        if (node.Scroll is not null) {
+            obj["scroll"] = node.Scroll;
+        }
+
         if (node.Direction is not null) {
             obj["direction"] = node.Direction;
         }
@@ -593,12 +600,88 @@ public static class IrJson {
             dynamic[key] = array;
         }
 
-        return new JsonObject {
+        var result = new JsonObject {
             ["base"] = SerializeStyleValues(style.Base),
             ["dynamic"] = dynamic,
             ["classes"] = new JsonArray(style.Classes.Select(c => (JsonNode?)JsonValue.Create(c)).ToArray()),
             ["dynamicClasses"] =
                 new JsonArray(style.DynamicClasses.Select(c => (JsonNode?)JsonValue.Create(c)).ToArray())
+        };
+
+        if (style.States.Count > 0) {
+            var states = new JsonObject();
+            foreach ((string name, StyleValues values) in style.States) {
+                states[name] = SerializeStyleValues(values);
+            }
+
+            result["states"] = states;
+        }
+
+        if (style.Transitions.Count > 0) {
+            result["transitions"] = TransitionsNode(style.Transitions);
+        }
+
+        if (style.Animations.Count > 0) {
+            var animations = new JsonArray();
+            foreach (AnimationValue animation in style.Animations) {
+                var frames = new JsonArray();
+                foreach (KeyframeValue frame in animation.Frames) {
+                    AddNode(frames, new JsonObject {
+                        ["offset"] = NumberNode(frame.Offset),
+                        ["style"] = SerializeStyleValues(frame.Style)
+                    });
+                }
+
+                var easing = new JsonArray();
+                AddNode(easing, NumberNode(animation.X1));
+                AddNode(easing, NumberNode(animation.Y1));
+                AddNode(easing, NumberNode(animation.X2));
+                AddNode(easing, NumberNode(animation.Y2));
+                AddNode(animations, new JsonObject {
+                    ["name"] = animation.Name,
+                    ["durationMs"] = NumberNode(animation.DurationMs),
+                    ["delayMs"] = NumberNode(animation.DelayMs),
+                    ["iterations"] = animation.Iterations,
+                    ["easing"] = easing,
+                    ["frames"] = frames
+                });
+            }
+
+            result["animations"] = animations;
+        }
+
+        if (style.Before is not null) {
+            result["before"] = SerializeDecoration(style.Before);
+        }
+
+        if (style.After is not null) {
+            result["after"] = SerializeDecoration(style.After);
+        }
+
+        if (style.ReducedMotionDisableAnimation) {
+            result["reducedMotionDisableAnimation"] = true;
+        }
+
+        if (style.ReducedMotionDisableTransition) {
+            result["reducedMotionDisableTransition"] = true;
+        }
+
+        return result;
+    }
+
+    private static JsonObject SerializeDecoration(DecorationStyleValue decoration)
+    {
+        var states = new JsonObject();
+        foreach ((string name, StyleValues values) in decoration.States) {
+            states[name] = SerializeStyleValues(values);
+        }
+
+        return new JsonObject {
+            ["present"] = decoration.Present,
+            ["inheritRadius"] = decoration.InheritRadius,
+            ["base"] = SerializeStyleValues(decoration.Base),
+            ["states"] = states,
+            ["transitions"] = TransitionsNode(decoration.Transitions)
         };
     }
 
@@ -681,7 +764,194 @@ public static class IrJson {
             obj["fontWeight"] = values.FontWeight;
         }
 
+        if (values.LetterSpacing.HasValue) {
+            obj["letterSpacing"] = NumberNode(values.LetterSpacing.Value);
+        }
+
+        if (values.Gradient is not null) {
+            obj["gradient"] = GradientNode(values.Gradient);
+        }
+
+        if (values.BoxShadows is not null) {
+            obj["boxShadows"] = ShadowsNode(values.BoxShadows);
+        }
+
+        if (values.Transform is not null) {
+            obj["transform"] = TransformNode(values.Transform);
+        }
+
+        if (values.Brightness.HasValue) {
+            obj["brightness"] = NumberNode(values.Brightness.Value);
+        }
+
+        if (values.Opacity.HasValue) {
+            obj["opacity"] = NumberNode(values.Opacity.Value);
+        }
+
+        if (values.BorderWidth.HasValue) {
+            obj["borderWidth"] = NumberNode(values.BorderWidth.Value);
+        }
+
+        if (values.BorderColor.HasValue) {
+            obj["borderColor"] = values.BorderColor.Value;
+        }
+
+        if (values.Position is not null) {
+            obj["position"] = values.Position;
+        }
+
+        if (values.Overflow is not null) {
+            obj["overflow"] = values.Overflow;
+        }
+
+        if (values.OverflowX is not null) {
+            obj["overflowX"] = values.OverflowX;
+        }
+
+        if (values.OverflowY is not null) {
+            obj["overflowY"] = values.OverflowY;
+        }
+
+        if (values.Cursor is not null) {
+            obj["cursor"] = values.Cursor;
+        }
+
+        if (values.WidthLength is not null) {
+            obj["widthLength"] = LengthNode(values.WidthLength);
+        }
+
+        if (values.HeightLength is not null) {
+            obj["heightLength"] = LengthNode(values.HeightLength);
+        }
+
+        if (values.LeftValue is not null) {
+            obj["left"] = LengthNode(values.LeftValue);
+        }
+
+        if (values.RightValue is not null) {
+            obj["right"] = LengthNode(values.RightValue);
+        }
+
+        if (values.TopValue is not null) {
+            obj["top"] = LengthNode(values.TopValue);
+        }
+
+        if (values.BottomValue is not null) {
+            obj["bottom"] = LengthNode(values.BottomValue);
+        }
+
+        if (values.Transitions is not null) {
+            obj["transitions"] = TransitionsNode(values.Transitions);
+        }
+
+        if (values.Animation is not null) {
+            obj["animation"] = AnimationShorthandNode(values.Animation);
+        }
+
+        if (values.AnimationPlayState is not null) {
+            obj["animationPlayState"] = values.AnimationPlayState;
+        }
+
+        if (values.TransitionDurationMs.HasValue) {
+            obj["transitionDurationMs"] = NumberNode(values.TransitionDurationMs.Value);
+        }
+
+        if (values.TransitionDelayMs.HasValue) {
+            obj["transitionDelayMs"] = NumberNode(values.TransitionDelayMs.Value);
+        }
+
+        if (values.ContentPresent.HasValue) {
+            obj["contentPresent"] = values.ContentPresent.Value;
+        }
+
+        if (values.RadiusInherit.HasValue) {
+            obj["radiusInherit"] = values.RadiusInherit.Value;
+        }
+
         return obj;
+    }
+
+    private static JsonObject LengthNode(LengthValue length)
+    {
+        return new JsonObject {
+            ["value"] = NumberNode(length.Value),
+            ["percent"] = length.Percent
+        };
+    }
+
+    private static JsonObject GradientNode(LinearGradientValue gradient)
+    {
+        var stops = new JsonArray();
+        foreach (GradientStopValue stop in gradient.Stops) {
+            AddNode(stops, new JsonObject {
+                ["position"] = NumberNode(stop.Position),
+                ["color"] = stop.Color
+            });
+        }
+
+        return new JsonObject {
+            ["angle"] = NumberNode(gradient.Angle),
+            ["stops"] = stops
+        };
+    }
+
+    private static JsonArray ShadowsNode(List<BoxShadowValue> shadows)
+    {
+        var array = new JsonArray();
+        foreach (BoxShadowValue shadow in shadows) {
+            AddNode(array, new JsonObject {
+                ["x"] = NumberNode(shadow.OffsetX),
+                ["y"] = NumberNode(shadow.OffsetY),
+                ["blur"] = NumberNode(shadow.Blur),
+                ["spread"] = NumberNode(shadow.Spread),
+                ["color"] = shadow.Color
+            });
+        }
+
+        return array;
+    }
+
+    private static JsonObject TransformNode(TransformValue transform)
+    {
+        return new JsonObject {
+            ["translateX"] = NumberNode(transform.TranslateX),
+            ["translateY"] = NumberNode(transform.TranslateY),
+            ["scaleX"] = NumberNode(transform.ScaleX),
+            ["scaleY"] = NumberNode(transform.ScaleY),
+            ["rotate"] = NumberNode(transform.Rotate),
+            ["skewX"] = NumberNode(transform.SkewX)
+        };
+    }
+
+    private static JsonObject TransitionsNode(Dictionary<string, TransitionValue> transitions)
+    {
+        var obj = new JsonObject();
+        foreach ((string property, TransitionValue timing) in transitions) {
+            obj[property] = new JsonObject {
+                ["durationMs"] = NumberNode(timing.DurationMs),
+                ["delayMs"] = NumberNode(timing.DelayMs),
+                ["x1"] = NumberNode(timing.X1),
+                ["y1"] = NumberNode(timing.Y1),
+                ["x2"] = NumberNode(timing.X2),
+                ["y2"] = NumberNode(timing.Y2)
+            };
+        }
+
+        return obj;
+    }
+
+    private static JsonObject AnimationShorthandNode(AnimationShorthandValue animation)
+    {
+        return new JsonObject {
+            ["name"] = animation.Name,
+            ["durationMs"] = NumberNode(animation.DurationMs),
+            ["delayMs"] = NumberNode(animation.DelayMs),
+            ["iterations"] = animation.Iterations,
+            ["x1"] = NumberNode(animation.X1),
+            ["y1"] = NumberNode(animation.Y1),
+            ["x2"] = NumberNode(animation.X2),
+            ["y2"] = NumberNode(animation.Y2)
+        };
     }
 
     private static JsonNode NumberNode(double value)
@@ -712,6 +982,12 @@ public static class IrJson {
             double d => NumberNode(d),
             JsonNode node => node.DeepClone(),
             double[] numbers => NumberArray(numbers),
+            LengthValue length => LengthNode(length),
+            LinearGradientValue gradient => GradientNode(gradient),
+            List<BoxShadowValue> shadows => ShadowsNode(shadows),
+            TransformValue transform => TransformNode(transform),
+            Dictionary<string, TransitionValue> transitions => TransitionsNode(transitions),
+            AnimationShorthandValue animation => AnimationShorthandNode(animation),
             IEnumerable<object?> list => new JsonArray(list.Select(ValueNode).ToArray()),
             _ => JsonValue.Create(value.ToString())
         };

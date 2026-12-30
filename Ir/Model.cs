@@ -320,6 +320,83 @@ public sealed class ComponentRefInfo {
     public string SourceFile = "";
 }
 
+public sealed class LengthValue {
+    public bool Percent;
+    public double Value;
+}
+
+public sealed class GradientStopValue {
+    public uint Color;
+    public double Position;
+}
+
+public sealed class LinearGradientValue {
+    public double Angle = 180;
+    public List<GradientStopValue> Stops = new();
+}
+
+public sealed class BoxShadowValue {
+    public double Blur;
+    public uint Color;
+    public double OffsetX;
+    public double OffsetY;
+    public double Spread;
+}
+
+public sealed class TransformValue {
+    public double Rotate;
+    public double ScaleX = 1;
+    public double ScaleY = 1;
+    public double SkewX;
+    public double TranslateX;
+    public double TranslateY;
+}
+
+public sealed class TransitionValue {
+    public double DelayMs;
+    public double DurationMs;
+    public double X1 = 0.25;
+    public double X2 = 0.25;
+    public double Y1 = 0.1;
+    public double Y2 = 1;
+}
+
+public sealed class AnimationShorthandValue {
+    public double DelayMs;
+    public double DurationMs;
+    public int Iterations = 1;
+    public string Name = "";
+    public double X1 = 0.25;
+    public double X2 = 0.25;
+    public double Y1 = 0.1;
+    public double Y2 = 1;
+}
+
+public sealed class KeyframeValue {
+    public double Offset;
+    public StyleValues Style = new();
+}
+
+public sealed class AnimationValue {
+    public double DelayMs;
+    public double DurationMs;
+    public List<KeyframeValue> Frames = new();
+    public int Iterations = 1;
+    public string Name = "";
+    public double X1 = 0.25;
+    public double X2 = 0.25;
+    public double Y1 = 0.1;
+    public double Y2 = 1;
+}
+
+public sealed class DecorationStyleValue {
+    public StyleValues Base = new();
+    public bool InheritRadius;
+    public bool Present;
+    public Dictionary<string, StyleValues> States = new();
+    public Dictionary<string, TransitionValue> Transitions = new();
+}
+
 public sealed class StyleValues {
     public string? AlignItems;
     public uint? Background;
@@ -340,6 +417,32 @@ public sealed class StyleValues {
     public double[]? Padding;
     public double? Radius;
     public double? Width;
+    public LinearGradientValue? Gradient;
+    public List<BoxShadowValue>? BoxShadows;
+    public TransformValue? Transform;
+    public double? Brightness;
+    public double? Opacity;
+    public double? BorderWidth;
+    public uint? BorderColor;
+    public string? Position;
+    public string? Overflow;
+    public string? OverflowX;
+    public string? OverflowY;
+    public string? Cursor;
+    public double? LetterSpacing;
+    public LengthValue? WidthLength;
+    public LengthValue? HeightLength;
+    public LengthValue? LeftValue;
+    public LengthValue? RightValue;
+    public LengthValue? TopValue;
+    public LengthValue? BottomValue;
+    public Dictionary<string, TransitionValue>? Transitions;
+    public AnimationShorthandValue? Animation;
+    public string? AnimationPlayState;
+    public double? TransitionDurationMs;
+    public double? TransitionDelayMs;
+    public bool? ContentPresent;
+    public bool? RadiusInherit;
 
     public StyleValues Clone()
     {
@@ -362,7 +465,33 @@ public sealed class StyleValues {
             AlignItems = AlignItems,
             JustifyContent = JustifyContent,
             Flex = Flex,
-            FontWeight = FontWeight
+            FontWeight = FontWeight,
+            Gradient = Gradient,
+            BoxShadows = BoxShadows is null ? null : new List<BoxShadowValue>(BoxShadows),
+            Transform = Transform,
+            Brightness = Brightness,
+            Opacity = Opacity,
+            BorderWidth = BorderWidth,
+            BorderColor = BorderColor,
+            Position = Position,
+            Overflow = Overflow,
+            OverflowX = OverflowX,
+            OverflowY = OverflowY,
+            Cursor = Cursor,
+            LetterSpacing = LetterSpacing,
+            WidthLength = WidthLength,
+            HeightLength = HeightLength,
+            LeftValue = LeftValue,
+            RightValue = RightValue,
+            TopValue = TopValue,
+            BottomValue = BottomValue,
+            Transitions = Transitions is null ? null : new Dictionary<string, TransitionValue>(Transitions),
+            Animation = Animation,
+            AnimationPlayState = AnimationPlayState,
+            TransitionDurationMs = TransitionDurationMs,
+            TransitionDelayMs = TransitionDelayMs,
+            ContentPresent = ContentPresent,
+            RadiusInherit = RadiusInherit
         };
     }
 }
@@ -378,6 +507,13 @@ public sealed class ResolvedStyle {
     public List<string> Classes = new();
     public Dictionary<string, List<DynamicStyleRule>> Dynamic = new();
     public List<string> DynamicClasses = new();
+    public Dictionary<string, StyleValues> States = new();
+    public Dictionary<string, TransitionValue> Transitions = new();
+    public List<AnimationValue> Animations = new();
+    public DecorationStyleValue? Before;
+    public DecorationStyleValue? After;
+    public bool ReducedMotionDisableAnimation;
+    public bool ReducedMotionDisableTransition;
 }
 
 public sealed class AttrBinding {
@@ -432,6 +568,7 @@ public sealed class IrNode {
     public bool? NeedsBorder;
     public Expr? Show;
     public SourceLoc Source = new();
+    public string? Scroll;
     public string SourceTag = "";
     public ResolvedStyle Style = new();
     public TextContent? Text;
@@ -448,6 +585,9 @@ public sealed class IrStyleRule {
     public string ClassName = "";
     public Dictionary<string, object?> Declarations = new();
     public string Layer = "scoped";
+    public string State = "normal";
+    public string Pseudo = "";
+    public bool ReducedMotion;
     public int Order;
 }
 

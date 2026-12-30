@@ -82,3 +82,17 @@ C++ 接口无需在 `metadata/yuri-ui.json` 中登记。
 
 `sdk.exports` 的 `signature` 填写同名 TypeScript 函数签名，省略 `export declare` 前缀。
 可选的 `overloads` 数组按顺序列出额外签名，`description` 用于编辑器文档提示。
+
+## 样式与元数据
+
+`metadata/yuri-ui.json` 是控件、属性、事件、SDK 导出和 CSS 属性表的唯一来源。
+`styles.properties` 的每一项由 `type`（值解析器类别）、`key`（样式字段名）和可选 `side`
+描述；新增同类型 CSS 属性只需增加元数据条目，`Styles.cs` 与预览器会按类型统一解析：
+
+- 状态/伪元素规则：`.class:hover`、`:active`、`:focus`、`:disabled`、`::before`、`::after`
+- at-rule：`@keyframes`、`@media (prefers-reduced-motion: reduce)`
+- 视觉属性：`linear-gradient`、多层 `box-shadow`、`transform`、`filter: brightness`、
+  `transition`、`animation`、`content`、`opacity`、`border`、`cursor`、`overflow`
+- 生成代码只在节点使用扩展样式时包裹 `StyleBox`；纯 C++ 控件与既有动画路径不增加开销
+
+Vue、CSS 和 Tailwind 的用法与交互示例见 [hello-yuri-ui 的 README](https://github.com/love-yuri/hello-yuri-ui#readme)。
