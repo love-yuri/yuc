@@ -564,6 +564,32 @@ public static class Program
                 }
                 finally { Cleanup(dir); }
             });
+            await Test("列表借用属性，按值捕获用到的行变量，下标与字段在同一次求值中读取", async () =>
+            {
+                var dir = TempDir();
+                try {
+                    WriteFile(dir, "app.vue", """
+                        <script setup lang="ts">
+                        import { ref } from 'yuri-ui'
+                        const items = ref([{ id: 1, title: 'A' }, { id: 2, title: 'B' }])
+                        const page = ref(0)
+                        function select(i: number): void { page.value = i }
+                        </script>
+                        <template>
+                          <VBox>
+                            <Button v-for="(item, i) in items" :key="item.id" @click="select(i)">{{ item.title }}</Button>
+                            <Label>{{ items[page].title }}</Label>
+                            <Label>{{ items[0].title }}</Label>
+                          </VBox>
+                        </template>
+                        """);
+                    var r = await Run(["build", "app.vue", "--out", "gen"], dir);
+                    Require(r.Code == 0, r.Stderr);
+                    var cpp = File.ReadAllText(Path.Combine(dir, "gen", "app.cppm"));
+                    Require(cpp.Contains("ForEach(self->items_)") && cpp.Contains(".key([=]("), cpp);
+                    Require(cpp.Contains(".on_click([=]() { self->select(i); })"), cpp);
+                } finally { Cleanup(dir); }
+            });
             await Test("按钮共享同一类条件并按字段优先级覆盖，纯色叶节点不创建空布局", async () =>
             {
                 var dir = TempDir();

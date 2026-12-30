@@ -19,7 +19,7 @@ public static class CppGenerator {
 
     private sealed class GenCtx {
         public string Receiver = "state"; // state | self
-        public List<string> RowParams = new();
+        public Dictionary<string, string> RowParams = new();
         public List<string> EventParams = new();
     }
 
@@ -868,7 +868,6 @@ public static class CppGenerator {
                 case AppStateExpr app:
                     return $"{AppNamespace(app.Module)}::{AppStateAccessor(app.Module, app.Name)}().get()";
                 case LocalExpr local:
-                    return SanitizeIdent(local.Name);
                 case MemberExpr member: {
                     string obj = EmitValue(member.Object, ctx);
                     if (member.Property == "length") {
@@ -877,6 +876,7 @@ public static class CppGenerator {
 
                     return $"({obj}).{FieldName(member.Object.Type, member.Property)}";
                 }
+                    return ctx.RowParams.GetValueOrDefault(local.Name, SanitizeIdent(local.Name));
                 case IndexExpr index:
                     return $"({EmitValue(index.Object, ctx)})[static_cast<std::size_t>({EmitValue(index.Index, ctx)})]";
                 case UnaryExpr unary: {
@@ -1010,7 +1010,7 @@ public static class CppGenerator {
                         Reactive = true
                     };
                 case LocalExpr local:
-                    return new TplResult { Code = SanitizeIdent(local.Name), Reactive = false };
+                    return new TplResult { Code = EmitValue(local, ctx), Reactive = false };
                 case MemberExpr member: {
                     var obj = EmitTpl(member.Object, ctx);
                     if (member.Property == "length") {
@@ -1157,18 +1157,6 @@ public static class CppGenerator {
             }
 
             return $"yuri::ui::views::constant<bool>({result.Code})";
-        }
-
-        private string CaptureList(GenCtx ctx)
-        {
-            var names = new List<string> { "self" };
-            foreach (string name in ctx.RowParams) {
-                if (!names.Contains(name)) {
-                    names.Add(name);
-                }
-            }
-
-            return $"[{string.Join(", ", names)}]";
         }
 
         private static string Lambda(string parameters, string body)
@@ -2508,27 +2496,49 @@ public static class CppGenerator {
         private string EmitList(IrNode node, GenCtx ctx)
         {
             var list = node.List!;
-            var sourceTpl = EmitTpl(list.Source, ctx);
-            string sourceCode;
-            if (sourceTpl.Reactive) {
-                sourceCode = $"yuri::ui::views::value_expression({sourceTpl.Code})";
-            } else {
-                sourceCode = $"yuri::ui::views::constant<{CppType(list.Source.Type)}>({sourceTpl.Code})";
+            // ForEach 直接借用属性的向量，计算出的临时向量由列表接管。
+            string sourceCode = list.Source is RefExpr source
+                ? $"{Prefix(ctx)}{StateMember(source.Name)}"
+                : EmitTpl(list.Source, ctx).Code;
+
+            var rowCtx = new GenCtx { Receiver = "self", RowParams = new(ctx.RowParams) };
+            // 内层行变量可以遮蔽外层同名变量。C++ 参数不能和捕获项同名。
+            string AddParam(string name)
+            {
+                string stem = SanitizeIdent(name);
+                string candidate = stem;
+                int suffix = 1;
+                while (candidate == "self" || ctx.RowParams.ContainsValue(candidate) ||
+                       rowCtx.RowParams.ContainsValue(candidate)) {
+                    candidate = $"{stem}_{suffix++}";
+                }
+
+                rowCtx.RowParams[name] = candidate;
+                return candidate;
             }
 
-            string itemName = SanitizeIdent(list.ItemName);
+            string itemName = AddParam(list.ItemName);
             string itemCpp = CppType(list.ItemType);
-            string itemParam = list.ItemType.Kind is TypeKind.Object or TypeKind.Array
+            string itemParam = list.ItemType.Kind is TypeKind.Object or TypeKind.Array or TypeKind.String
                 ? $"const {itemCpp} &{itemName}"
                 : $"{itemCpp} {itemName}";
 
+            if (list.IndexName is not null) {
+                itemParam += $", double {AddParam(list.IndexName)}";
+            }
+
             string keyCpp = CppType(list.Key.Type);
-            var keyCtx = new GenCtx { Receiver = "self", RowParams = new List<string>(ctx.RowParams) { itemName } };
-            var keyLambda = $"{CaptureList(ctx)}({itemParam}) -> {keyCpp} {{ return {EmitValue(list.Key, keyCtx)}; }}";
-            var bodyCtx = new GenCtx { Receiver = "self", RowParams = new List<string>(ctx.RowParams) { itemName } };
-            string body = EmitNode(list.Body, bodyCtx);
-            var itemLambda = $"{CaptureList(ctx)}({itemParam}) {{ return {body}; }}";
-            return $"yuri::ui::dsl::ForEach({sourceCode}).key({keyLambda}).item({itemLambda}).flex(0.0f)";
+            string keyBody = EmitValue(list.Key, rowCtx);
+            string keyLambda = $"[=]({itemParam}) -> {keyCpp} {{ return {keyBody}; }}";
+            string body = EmitNode(list.Body, rowCtx);
+            string itemLambda = body.Contains('\n')
+                ? $"[=]({itemParam}) {{\n  return {IndentTail(body, 1)};\n}}"
+                : $"[=]({itemParam}) {{ return {body}; }}";
+            var lines = new List<string> { $"yuri::ui::dsl::ForEach({sourceCode})" };
+            AddChainPart(lines, 1, CallWithArg("key", keyLambda));
+            AddChainPart(lines, 1, CallWithArg("item", itemLambda));
+            AddChainPart(lines, 1, "flex(0.0f)");
+            return string.Join("\n", lines);
         }
     }
 }

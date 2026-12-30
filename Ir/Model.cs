@@ -541,6 +541,7 @@ public sealed class BranchData {
 public sealed class ListData {
     public IrNode Body = null!;
     public string ItemName = "";
+    public string? IndexName;
     public TsType ItemType = TsType.Any();
     public Expr Key = null!;
     public Expr Source = null!;

@@ -765,7 +765,7 @@ public sealed class TemplateCompiler {
         string code = dir.ExpContent ?? "";
         var match = Regex.Match(
             code,
-            @"^\s*\(?([A-Za-z_$][A-Za-z0-9_$]*)(?:\s*,\s*([A-Za-z_$][A-Za-z0-9_$]*))?\)?\s+(?:in|of)\s+([\s\S]+?)\s*$"
+            @"^\s*(?:(?<open>\()\s*)?([A-Za-z_$][A-Za-z0-9_$]*)(?:\s*,\s*([A-Za-z_$][A-Za-z0-9_$]*))?(?(open)\s*\))\s+(?:in|of)\s+([\s\S]+?)\s*$"
         );
 
         if (!match.Success) {
@@ -773,7 +773,7 @@ public sealed class TemplateCompiler {
                 _host.TemplateStart + dir.Start,
                 _host.TemplateStart + dir.End,
                 "v-for 语法暂不支持",
-                "请写成 v-for=\"song in songs\""
+                "例如 v-for=\"song in songs\" 或 v-for=\"(song, i) in songs\""
             );
 
             return null;
@@ -781,20 +781,14 @@ public sealed class TemplateCompiler {
 
         string itemName = match.Groups[1].Value;
         string? indexName = match.Groups[2].Success ? match.Groups[2].Value : null;
-        if (indexName is not null) {
-            _host.Report(
-                _host.TemplateStart + dir.Start,
-                _host.TemplateStart + dir.End,
-                "v-for 暂不支持下标变量",
-                "首版请使用 v-for=\"item in items\"，需要下标时在脚本中把下标存入行数据"
-            );
-
+        if (indexName == itemName) {
+            _host.Report(locStart, locEnd, "v-for 的行变量和下标不能同名");
             return null;
         }
 
         string sourceCode = match.Groups[3].Value;
         int codeStart = _host.TemplateStart + dir.ExpStart;
-        int sourceOffset = codeStart + code.IndexOf(sourceCode, StringComparison.Ordinal);
+        int sourceOffset = codeStart + match.Groups[3].Index;
         string trimmedSource = sourceCode.Trim();
         int sourceAbs = sourceOffset + (sourceCode.Length - sourceCode.TrimStart().Length);
         var lowered = _host.Analyzer.ParseTemplateExpression(
@@ -823,7 +817,8 @@ public sealed class TemplateCompiler {
             ? lowered.Type.Element ?? TsType.Any()
             : TsType.Any();
 
-        var rowScope = _host.Analyzer.CreateRowScope(parentScope, itemName, elementType);
+        var rowScope = _host.Analyzer.CreateRowScope(parentScope, itemName, elementType,
+            indexName is null ? null : (indexName, TsType.Number()));
 
         var keyDir = el.Props.FirstOrDefault(p =>
             p.IsDirective && p.Name == "bind" && p.Arg == "key");
@@ -881,6 +876,7 @@ public sealed class TemplateCompiler {
             List = new ListData {
                 Source = lowered.Expr,
                 ItemName = itemName,
+                IndexName = indexName,
                 ItemType = elementType,
                 Key = keyExpr,
                 Body = body

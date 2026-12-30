@@ -507,6 +507,7 @@ public static class IrJson {
             obj["list"] = new JsonObject {
                 ["source"] = SerializeExpr(node.List.Source),
                 ["itemName"] = node.List.ItemName,
+                ["indexName"] = node.List.IndexName,
                 ["itemType"] = SerializeType(node.List.ItemType),
                 ["key"] = SerializeExpr(node.List.Key),
                 ["body"] = SerializeNode(node.List.Body)
