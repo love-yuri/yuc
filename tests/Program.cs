@@ -32,6 +32,14 @@ public static class Program
 
         public async Task RunAll()
         {
+            await Test("watch 的 --preview 是开关，snapshot 的 --preview 接受路径", () =>
+            {
+                var watch = Cli.ParseArgs(["--preview", "src/app.vue", "--port", "37922"], "watch");
+                Require(watch.Flags.Contains("preview") && watch.Positional.Single() == "src/app.vue", "监听参数解析错误");
+                var snapshot = Cli.ParseArgs(["src/app.vue", "--preview", "preview.exe"], "snapshot");
+                Require(snapshot.Options["preview"] == "preview.exe", "快照参数解析错误");
+                return Task.CompletedTask;
+            });
             await Test("示例组件通过检查", async () =>
             {
                 var r = await Run(["check", "examples/app.vue", "examples/counter.vue", "examples/example.vue", "examples/song_item.vue",

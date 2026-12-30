@@ -40,6 +40,9 @@ yuc build <file.vue...> --out <dir> [--root dir] [--single] [--depfile file]
 yuc ir <file.vue...> [--out file.json] [--root dir]
 yuc plan <file.vue...> --out <dir> [--root dir]
 yuc watch <file.vue...> [--preview] [--out dir] [--root dir] [--port n]
+yuc snapshot <file.vue...> --out <file.png> [--root dir] [--component id]
+    [--state normal|hover|active|disabled] [--states s1,s2,...] [--time-ms ms]
+    [--width n] [--height n] [--dump-tree] [--list-components] [--preview exe]
 yuc create <name> [--output dir] [--libs-dir dir] [--repo url-or-path] [--ref tag-or-commit] [--copy]
 ```
 
@@ -51,6 +54,74 @@ yuc create <name> [--output dir] [--libs-dir dir] [--repo url-or-path] [--ref ta
 - `create`：新建项目。`--repo` / `--framework-dir` 指向本地框架目录且未传 `--ref` 时，
   默认创建**目录链接**（Windows 为目录联接，其它平台为符号链接），修改框架源码无需重新同步；
   显式传 `--copy` 才复制工作区快照。传 `--ref` 时按 Git 检出指定版本。
+- `snapshot`：**无窗口**离屏渲染组件快照，用于样式、状态和动画调试（见下文）。
+
+## 无窗口调试（推荐）
+
+验证 CSS 状态、伪元素、渐变、阴影、过渡和关键帧时，不需要打开窗口或在真实界面里模拟鼠标点击。
+`yuc snapshot` 会编译 IR 并调用 `yuri-ui-preview` 的离屏快照模式，整个流程不创建平台窗口、
+不经过交换链，直接输出 PNG / 控件树文本：
+
+```bash
+# 一次输出 normal / hover / active / disabled 四张状态图
+yuc snapshot src/views/hello.vue --out build/hello.png --states normal,hover,active,disabled
+
+# 只验证悬停状态，并把关键帧推进到 750ms
+yuc snapshot src/views/hello.vue --out build/hello-hover.png --state hover --time-ms 750
+
+# 列出 IR 中的组件，定位局部组件预览目标
+yuc snapshot src/app.vue --list-components
+
+# 离屏渲染后打印控件树类型、几何与可见性，核对布局尺寸
+yuc snapshot src/views/hello.vue --out build/hello.png --state hover --dump-tree
+
+# 指定预览器可执行文件（或设置 YURI_PREVIEW_EXECUTABLE / 放到 PATH 中）
+yuc snapshot src/views/hello.vue --out build/hello.png \
+  --preview /path/to/pixel-journey/build/preview/yuri-ui-preview
+```
+
+预览器默认按以下顺序查找：`--preview <path>`、环境变量 `YURI_PREVIEW_EXECUTABLE`、
+`yuc` 同目录的 `yuri-ui-preview(.exe)`、`PATH`。预览器由框架仓库构建：
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target yuri-ui-preview
+```
+
+`yuc snapshot` 支持的参数：
+
+| 参数 | 作用 |
+|---|---|
+| `--out <file.png>` | 输出快照路径；父目录会自动创建 |
+| `--component <id-or-class>` | 预览 IR 中指定子组件，默认入口根组件 |
+| `--state <state>` | 强制所有 `StyleBox` 使用 `normal`、`hover`、`active` 或 `disabled` |
+| `--states a,b,c` | 一次生成多张快照，文件名插入状态后缀，例如 `hello.hover.png` |
+| `--time-ms <n>` | 快照前虚拟推进动画/关键帧时间（毫秒），不等待真实时间 |
+| `--width n` / `--height n` | 覆盖 `<preview>` 的尺寸 |
+| `--dump-tree` | 输出控件树（类型、几何尺寸、可见性） |
+| `--list-components` | 列出 IR 组件 id 与类名；可单独使用 |
+
+也可以直接调用预览器达到同样效果：
+
+```bash
+yuri-ui-preview --ir build/app.ir.json --snapshot build/app.png \
+  --states normal,hover,active --time-ms 750 --dump-tree
+yuri-ui-preview --ir build/app.ir.json --list-components
+```
+
+### 调试约定与实现
+
+- 设置 `YURI_REDUCED_MOTION=1` 可让 `yuc snapshot` / `yuri-ui-preview` 以“减少动态效果”模式出图，
+  验证 `@media (prefers-reduced-motion: reduce)` 规则；不设置时 Windows 读取系统动画设置。
+- 强制状态由 `ui::style::DebugState` 注入，不依赖真实鼠标事件；在构建控件树前生效，
+  因此不会触发状态切换过渡，直接得到目标状态的外观。`--time-ms` 通过
+  `ui::seek_animations(host, ms)` 虚拟推进 `frame_clock` 并采样宿主动画，适合检查关键帧中间帧。
+- C++ 侧同样可用：`ui::style::set_style_debug_state(...)`、`ui::style::refresh_style_debug_state(root)`
+  以及离屏截图模块 `yuri.ui.capture`（`seek_animations` / `capture` / `save_capture`）。
+- 框架的 `mouse_dispatch_test --case style_runtime` 在无窗口、无 GPU 条件下验证状态、过渡、
+  关键帧暂停和减少动态效果；`graphics_test` 验证线性渐变、斜切仿射与图片着色。
+- 调试样式问题时优先顺序：`yuc check` → `yuc snapshot --states ... --dump-tree` →
+  需要交互/热更新时再使用 `yuc watch --preview` 打开真实窗口。
 
 ## 生成与校验类型
 

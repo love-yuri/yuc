@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -19,10 +20,11 @@ public sealed class ParsedArgs {
 public static class Cli {
     private static readonly HashSet<string> OptionNames = new(StringComparer.Ordinal) {
         "out", "root", "metadata", "depfile", "port", "css", "host",
-        "output", "libs-dir", "repo", "ref", "framework-dir"
+        "output", "libs-dir", "repo", "ref", "framework-dir",
+        "component", "state", "states", "time-ms", "preview", "width", "height"
     };
 
-    public static ParsedArgs ParseArgs(string[] argv)
+    public static ParsedArgs ParseArgs(string[] argv, string? command = null)
     {
         var result = new ParsedArgs();
         for (var i = 0; i < argv.Length; i++) {
@@ -43,7 +45,7 @@ public static class Cli {
                     result.Options[name] = arg.Substring(eq + 1);
                 } else {
                     name = arg.Substring(2);
-                    if (OptionNames.Contains(name)) {
+                    if (OptionNames.Contains(name) && !(command == "watch" && name == "preview")) {
                         if (i + 1 >= argv.Length) {
                             throw new InvalidOperationException($"选项 --{name} 缺少参数");
                         }
@@ -79,6 +81,9 @@ public static class Cli {
                  yuc ir <file.vue...> [--out file.json] [--root dir]
                  yuc plan <file.vue...> [--out <dir>] [--root dir]
                  yuc watch <file.vue...> [--preview] [--out dir] [--root dir] [--port n]
+                 yuc snapshot <file.vue...> --out <file.png> [--root dir] [--component id]
+                     [--state normal|hover|active|disabled] [--states s1,s2,...] [--time-ms ms]
+                     [--width n] [--height n] [--dump-tree] [--list-components] [--preview exe]
                  yuc create <name> [--output dir] [--libs-dir dir] [--repo url-or-path] [--ref tag-or-commit] [--copy]
 
                说明：
@@ -88,6 +93,7 @@ public static class Cli {
                  ir          输出经过校验的共享 UI IR（JSON），供预览器读取
                  plan        以 JSON 输出生成文件与依赖，供 CMake 配置阶段使用
                  watch       监听源文件变化并增量重建；--preview 时连接或启动 yuri-ui-preview
+                 snapshot    无窗口离屏渲染组件快照，按状态与时间调试样式/交互/关键帧，无需打开窗口模拟点击
                  create      从框架仓库或本地工作目录创建可构建的新项目（本地 --repo 目录默认创建目录链接，--copy 显式复制工作区）
                """;
     }
@@ -103,7 +109,7 @@ public static class Cli {
             }
 
             string command = argv[0];
-            var args = ParseArgs(argv.Skip(1).ToArray());
+            var args = ParseArgs(argv.Skip(1).ToArray(), command);
             if (args.Flags.Contains("help")) {
                 stdout.WriteLine(Usage());
                 return 0;
@@ -122,6 +128,8 @@ public static class Cli {
                     return CommandPlan(args, stdout, stderr);
                 case "watch":
                     return await WatchCommand.RunAsync(args, stdout, stderr);
+                case "snapshot":
+                    return await CommandSnapshotAsync(args, stdout, stderr);
                 case "create":
                     return await NewProjectCommand.RunAsync(args, stdout, stderr, false);
                 case "new":
@@ -430,6 +438,184 @@ public static class Cli {
         }
 
         return 0;
+    }
+
+    private static async Task<int> CommandSnapshotAsync(ParsedArgs args, TextWriter stdout, TextWriter stderr)
+    {
+        string cwd = Environment.CurrentDirectory;
+        string root = ResolveRoot(args);
+        var files = ResolveFiles(args);
+        var meta = LoadMetadataFor(args);
+        var result = CompileAll(files, root, meta, 1, args.Flags.Contains("shorthand"), stderr);
+        PrintDiagnostics(result.Compiler.Diagnostics, stderr);
+        if (result.Compiler.Diagnostics.Any(d => d.Severity == "error")) {
+            return 1;
+        }
+
+        bool listComponents = args.Flags.Contains("list-components");
+        args.Options.TryGetValue("out", out string? outOption);
+        if (string.IsNullOrWhiteSpace(outOption) && !listComponents) {
+            stderr.WriteLine("yuc snapshot 需要 --out <file.png>（仅列出组件时可加 --list-components）");
+            return 1;
+        }
+
+        string? previewer;
+        try {
+            previewer = ResolvePreviewExecutable(args, cwd);
+        } catch (Exception ex) {
+            stderr.WriteLine($"无法找到 yuri-ui-preview：{ex.Message}");
+            stderr.WriteLine("提示：使用 --preview <path>、设置 YURI_PREVIEW_EXECUTABLE，或把 yuri-ui-preview 放进 PATH/与 yuc 同目录");
+            return 1;
+        }
+
+        string tempIr = Path.Combine(Path.GetTempPath(), $"yuc-snapshot-{Guid.NewGuid():N}.ir.json");
+        try {
+            File.WriteAllText(tempIr, IrJson.ToPretty(IrJson.SerializeIr(result.Ir)), new UTF8Encoding(false));
+            string metadataPath = ResolveMetadataPathFor(args, cwd);
+            var procArgs = new List<string> {
+                "--ir", tempIr,
+                "--metadata", metadataPath,
+            };
+            if (args.Options.TryGetValue("component", out string? component) && !string.IsNullOrWhiteSpace(component)) {
+                procArgs.Add("--component");
+                procArgs.Add(component);
+            }
+
+            if (!string.IsNullOrWhiteSpace(outOption)) {
+                string outPath = Path.GetFullPath(outOption, cwd);
+                string? parent = Path.GetDirectoryName(outPath);
+                if (!string.IsNullOrEmpty(parent)) {
+                    Directory.CreateDirectory(parent);
+                }
+
+                procArgs.Add("--snapshot");
+                procArgs.Add(outPath);
+            }
+
+            if (args.Options.TryGetValue("state", out string? state) && !string.IsNullOrWhiteSpace(state)) {
+                procArgs.Add("--state");
+                procArgs.Add(state);
+            }
+
+            if (args.Options.TryGetValue("states", out string? states) && !string.IsNullOrWhiteSpace(states)) {
+                procArgs.Add("--states");
+                procArgs.Add(states);
+            }
+
+            if (args.Options.TryGetValue("time-ms", out string? timeMs) && !string.IsNullOrWhiteSpace(timeMs)) {
+                procArgs.Add("--time-ms");
+                procArgs.Add(timeMs);
+            }
+
+            if (args.Options.TryGetValue("width", out string? width) && !string.IsNullOrWhiteSpace(width)) {
+                procArgs.Add("--width");
+                procArgs.Add(width);
+            }
+
+            if (args.Options.TryGetValue("height", out string? height) && !string.IsNullOrWhiteSpace(height)) {
+                procArgs.Add("--height");
+                procArgs.Add(height);
+            }
+
+            if (listComponents) {
+                procArgs.Add("--list-components");
+            }
+
+            if (args.Flags.Contains("dump-tree")) {
+                procArgs.Add("--dump-tree");
+            }
+
+            if (args.Flags.Contains("verbose")) {
+                procArgs.Add("--verbose");
+            }
+
+            var startInfo = new ProcessStartInfo {
+                FileName = previewer,
+                WorkingDirectory = cwd,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            foreach (string arg in procArgs) {
+                startInfo.ArgumentList.Add(arg);
+            }
+
+            using var process = Process.Start(startInfo);
+            if (process is null) {
+                stderr.WriteLine("无法启动 yuri-ui-preview");
+                return 1;
+            }
+
+            var stdoutTask = process.StandardOutput.ReadToEndAsync();
+            var stderrTask = process.StandardError.ReadToEndAsync();
+            await process.WaitForExitAsync();
+            stdout.Write(await stdoutTask);
+            stderr.Write(await stderrTask);
+            return process.ExitCode == 0 ? 0 : 1;
+        } finally {
+            try {
+                if (File.Exists(tempIr)) {
+                    File.Delete(tempIr);
+                }
+            } catch {
+                // 忽略临时文件清理失败
+            }
+        }
+    }
+
+    private static string ResolvePreviewExecutable(ParsedArgs args, string cwd)
+    {
+        string exeName = OperatingSystem.IsWindows() ? "yuri-ui-preview.exe" : "yuri-ui-preview";
+        string? explicitPath = null;
+        if (args.Options.TryGetValue("preview", out string? given) && !string.IsNullOrWhiteSpace(given)) {
+            explicitPath = given.Trim();
+        } else if (!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("YURI_PREVIEW_EXECUTABLE"))) {
+            explicitPath = Environment.GetEnvironmentVariable("YURI_PREVIEW_EXECUTABLE")!.Trim();
+        }
+
+        if (explicitPath is not null) {
+            string candidate = Path.IsPathRooted(explicitPath)
+                ? explicitPath
+                : Path.GetFullPath(explicitPath, cwd);
+            if (File.Exists(candidate)) {
+                return candidate;
+            }
+
+            if (!explicitPath.Contains(Path.DirectorySeparatorChar) &&
+                !explicitPath.Contains(Path.AltDirectorySeparatorChar)) {
+                string? onPath = FindOnPath(explicitPath);
+                if (onPath is not null) {
+                    return onPath;
+                }
+            }
+
+            throw new FileNotFoundException($"找不到预览器可执行文件 {explicitPath}");
+        }
+
+        return WatchCommand.FindPreviewExecutable(cwd)
+            ?? throw new FileNotFoundException($"未在 yuc 同目录、框架构建目录或 PATH 中找到 {exeName}");
+    }
+
+    private static string? FindOnPath(string name)
+    {
+        string? path = Environment.GetEnvironmentVariable("PATH");
+        if (string.IsNullOrEmpty(path)) {
+            return null;
+        }
+
+        foreach (string entry in path.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)) {
+            try {
+                string candidate = Path.Combine(entry.Trim().Trim('"'), name);
+                if (File.Exists(candidate)) {
+                    return candidate;
+                }
+            } catch {
+                // 忽略 PATH 中的非法路径
+            }
+        }
+
+        return null;
     }
 
     private static List<string> CollectTransitiveDeps(Dictionary<string, IrBlock> blocks, string rootId)

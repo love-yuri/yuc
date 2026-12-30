@@ -375,9 +375,10 @@ public static class WatchCommand {
         return OperatingSystem.IsWindows() ? "yuri-ui-preview.exe" : "yuri-ui-preview";
     }
 
-    private static string? FindPreviewExecutable(string root)
+    internal static string? FindPreviewExecutable(string root)
     {
-        string? env = Environment.GetEnvironmentVariable("YURI_PREVIEW_EXE");
+        string? env = Environment.GetEnvironmentVariable("YURI_PREVIEW_EXECUTABLE")
+            ?? Environment.GetEnvironmentVariable("YURI_PREVIEW_EXE");
         if (!string.IsNullOrEmpty(env) && File.Exists(env)) {
             return env;
         }
@@ -400,6 +401,13 @@ public static class WatchCommand {
             Path.Combine(root, "build-rel", "preview", "Release", exe),
             Path.Combine(root, "build-rel", "preview", "Debug", exe)
         };
+
+        string? project = ProjectLayout.FindProjectRoot(root);
+        if (project is not null && ProjectLayout.TryFindFrameworkDir(project, out string framework)) {
+            foreach (string build in new[] { "build", "build-win-dx11", "build-rel" }) {
+                candidates.Add(Path.Combine(framework, build, "preview", exe));
+            }
+        }
 
         foreach (string candidate in candidates) {
             if (File.Exists(candidate)) {
