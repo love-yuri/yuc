@@ -52,7 +52,7 @@ public static class CppGenerator {
         private readonly Metadata _meta;
         private readonly Dictionary<string, string> _propFields = new();
         private readonly Dictionary<string, string> _stateNames = new();
-        private readonly Dictionary<string, StructInfo> _structs = new();
+        private readonly List<StructInfo> _structs = new();
         private readonly HashSet<string> _usedStructNames = new();
 
         public Generator(IrBlock block, Metadata meta)
@@ -436,13 +436,12 @@ public static class CppGenerator {
             if (type.Kind == TypeKind.Object) {
                 type.Name ??= UniqueStructName(PascalCaseName(hint));
                 string name = type.Name;
-                if (_structs.ContainsKey(name)) {
+                if (_fieldsByStruct.ContainsKey(name)) {
                     return;
                 }
 
                 var fields = new List<(string Key, TsType Type)>();
                 var fieldMap = new Dictionary<string, string>();
-                _structs[name] = new StructInfo { Name = name, Fields = fields };
                 _fieldsByStruct[name] = fieldMap;
                 _usedStructNames.Add(name);
                 foreach ((string key, var fieldType) in type.Fields ?? new Dictionary<string, TsType>()) {
@@ -450,6 +449,9 @@ public static class CppGenerator {
                     fieldMap[key] = SanitizeIdent(ToSnake(key));
                     EnsureType(fieldType, name + PascalCaseName(key));
                 }
+
+                // 先登记名字以免递归重入，等字段依赖全部就绪后再输出结构体。
+                _structs.Add(new StructInfo { Name = name, Fields = fields });
             }
         }
 
@@ -646,7 +648,7 @@ public static class CppGenerator {
             lines.Add($"export namespace {b.Namespace} {{");
             lines.Add("");
 
-            foreach (var info in _structs.Values) {
+            foreach (var info in _structs) {
                 lines.Add($"export struct {info.Name} {{");
                 foreach ((string key, var type) in info.Fields) {
                     lines.Add($"  {CppType(type)} {FieldName(type, key)} = {DefaultValue(type)};");
@@ -868,15 +870,9 @@ public static class CppGenerator {
                 case AppStateExpr app:
                     return $"{AppNamespace(app.Module)}::{AppStateAccessor(app.Module, app.Name)}().get()";
                 case LocalExpr local:
-                case MemberExpr member: {
-                    string obj = EmitValue(member.Object, ctx);
-                    if (member.Property == "length") {
-                        return $"static_cast<double>(({obj}).size())";
-                    }
-
-                    return $"({obj}).{FieldName(member.Object.Type, member.Property)}";
-                }
                     return ctx.RowParams.GetValueOrDefault(local.Name, SanitizeIdent(local.Name));
+                case MemberExpr member:
+                    return ReadMember(member, $"({EmitValue(member.Object, ctx)})");
                 case IndexExpr index:
                     return $"({EmitValue(index.Object, ctx)})[static_cast<std::size_t>({EmitValue(index.Index, ctx)})]";
                 case UnaryExpr unary: {
@@ -888,7 +884,7 @@ public static class CppGenerator {
                     return $"({unary.Op}{arg})";
                 }
                 case BinaryExpr binary:
-                    return $"(({EmitValue(binary.Left, ctx)}) {binary.Op} ({EmitValue(binary.Right, ctx)}))";
+                    return BinaryCode(EmitValue(binary.Left, ctx), binary.Op, EmitValue(binary.Right, ctx));
                 case LogicalExpr logical:
                     return $"(({EmitValue(logical.Left, ctx)}) {logical.Op} ({EmitValue(logical.Right, ctx)}))";
                 case CondExpr cond:
@@ -994,6 +990,22 @@ public static class CppGenerator {
 
         // ---- 模板表达式（响应式） ----
 
+        private string ReadMember(MemberExpr member, string obj)
+        {
+            return member.Property == "length"
+                ? $"static_cast<double>({obj}.size())"
+                : $"{obj}.{FieldName(member.Object.Type, member.Property)}";
+        }
+
+        // 在同一个读函数中完成下标和字段访问，避免先按值返回整行，也不暴露临时向量的引用。
+        private TplResult EmitIndexedTpl(IndexExpr index, GenCtx ctx, MemberExpr? member = null)
+        {
+            return CombineTpl(EmitTpl(index.Object, ctx), EmitTpl(index.Index, ctx), (items, i) => {
+                string item = $"({items})[static_cast<std::size_t>({i})]";
+                return member is null ? item : ReadMember(member, item);
+            });
+        }
+
         private TplResult EmitTpl(Expr expr, GenCtx ctx)
         {
             string prefix = Prefix(ctx);
@@ -1011,59 +1023,19 @@ public static class CppGenerator {
                     };
                 case LocalExpr local:
                     return new TplResult { Code = EmitValue(local, ctx), Reactive = false };
+                case MemberExpr { Object: IndexExpr index } member:
+                    return EmitIndexedTpl(index, ctx, member);
                 case MemberExpr member: {
                     var obj = EmitTpl(member.Object, ctx);
-                    if (member.Property == "length") {
-                        if (obj.Reactive) {
-                            return new TplResult {
-                                Code =
-                                    $"({obj.Code}).map([](const auto &value) {{ return static_cast<double>(value.size()); }})",
-                                Reactive = true
-                            };
+                    return obj.Reactive
+                        ? new TplResult {
+                            Code = $"({obj.Code}).map([](const auto &value) {{ return {ReadMember(member, "value")}; }})",
+                            Reactive = true
                         }
-
-                        return new TplResult {
-                            Code = $"static_cast<double>(({obj.Code}).size())",
-                            Reactive = false
-                        };
-                    }
-
-                    string field = FieldName(member.Object.Type, member.Property);
-                    if (obj.Reactive) {
-                        return new TplResult {
-                            Code = $"({obj.Code}).map([](const auto &value) {{ return value.{field}; }})",
-                            Reactive = true
-                        };
-                    }
-
-                    return new TplResult { Code = $"({obj.Code}).{field}", Reactive = false };
+                        : new TplResult { Code = ReadMember(member, $"({obj.Code})") };
                 }
-                case IndexExpr index: {
-                    var obj = EmitTpl(index.Object, ctx);
-                    var idx = EmitTpl(index.Index, ctx);
-                    if (!obj.Reactive && !idx.Reactive) {
-                        return new TplResult {
-                            Code = $"({obj.Code})[static_cast<std::size_t>({idx.Code})]",
-                            Reactive = false
-                        };
-                    }
-
-                    if (obj.Reactive && !idx.Reactive) {
-                        return new TplResult {
-                            Code =
-                                $"({obj.Code}).map([index = {idx.Code}](const auto &value) {{ return value[static_cast<std::size_t>(index)]; }})",
-                            Reactive = true
-                        };
-                    }
-
-                    string objExpr = obj.Reactive ? obj.Code : $"yuri::ui::views::constant({obj.Code})";
-                    string idxExpr = idx.Reactive ? idx.Code : $"yuri::ui::views::constant({idx.Code})";
-                    return new TplResult {
-                        Code =
-                            $"yuri::ui::combine({objExpr}, {idxExpr}, [](const auto &value, const auto &i) {{ return value[static_cast<std::size_t>(i)]; }})",
-                        Reactive = true
-                    };
-                }
+                case IndexExpr index:
+                    return EmitIndexedTpl(index, ctx);
                 case UnaryExpr unary: {
                     var arg = EmitTpl(unary.Arg, ctx);
                     if (unary.Op == "!") {
@@ -1120,33 +1092,14 @@ public static class CppGenerator {
             }
         }
 
+        private static string BinaryCode(string left, string op, string right)
+        {
+            return op == "%" ? $"std::fmod({left}, {right})" : $"(({left}) {op} ({right}))";
+        }
+
         private TplResult EmitBinaryTpl(Expr leftExpr, Expr rightExpr, string op, GenCtx ctx)
         {
-            var left = EmitTpl(leftExpr, ctx);
-            var right = EmitTpl(rightExpr, ctx);
-            if (!left.Reactive && !right.Reactive) {
-                return new TplResult { Code = $"(({left.Code}) {op} ({right.Code}))", Reactive = false };
-            }
-
-            if (left.Reactive && !right.Reactive) {
-                return new TplResult {
-                    Code = $"({left.Code}).map([right = {right.Code}](const auto &left) {{ return left {op} right; }})",
-                    Reactive = true
-                };
-            }
-
-            if (!left.Reactive && right.Reactive) {
-                return new TplResult {
-                    Code = $"({right.Code}).map([left = {left.Code}](const auto &right) {{ return left {op} right; }})",
-                    Reactive = true
-                };
-            }
-
-            return new TplResult {
-                Code =
-                    $"yuri::ui::combine({left.Code}, {right.Code}, [](const auto &left, const auto &right) {{ return left {op} right; }})",
-                Reactive = true
-            };
+            return CombineTpl(EmitTpl(leftExpr, ctx), EmitTpl(rightExpr, ctx), op);
         }
 
         private string BoolExpression(Expr expr, GenCtx ctx)
@@ -1644,27 +1597,32 @@ public static class CppGenerator {
 
         private TplResult CombineTpl(TplResult a, TplResult b, string op)
         {
+            return CombineTpl(a, b, (left, right) => BinaryCode(left, op, right));
+        }
+
+        private static TplResult CombineTpl(TplResult a, TplResult b, Func<string, string, string> combine)
+        {
             if (!a.Reactive && !b.Reactive) {
-                return new TplResult { Code = $"(({a.Code}) {op} ({b.Code}))", Reactive = false };
+                return new TplResult { Code = combine(a.Code, b.Code), Reactive = false };
             }
 
             if (a.Reactive && !b.Reactive) {
                 return new TplResult {
-                    Code = $"({a.Code}).map([right = {b.Code}](const auto &left) {{ return left {op} right; }})",
+                    Code = $"({a.Code}).map([right = {b.Code}](const auto &left) {{ return {combine("left", "right")}; }})",
                     Reactive = true
                 };
             }
 
             if (!a.Reactive && b.Reactive) {
                 return new TplResult {
-                    Code = $"({b.Code}).map([left = {a.Code}](const auto &right) {{ return left {op} right; }})",
+                    Code = $"({b.Code}).map([left = {a.Code}](const auto &right) {{ return {combine("left", "right")}; }})",
                     Reactive = true
                 };
             }
 
             return new TplResult {
                 Code =
-                    $"yuri::ui::combine({a.Code}, {b.Code}, [](const auto &left, const auto &right) {{ return left {op} right; }})",
+                    $"yuri::ui::combine({a.Code}, {b.Code}, [](const auto &left, const auto &right) {{ return {combine("left", "right")}; }})",
                 Reactive = true
             };
         }

@@ -1508,6 +1508,10 @@ public sealed class ScriptAnalyzer {
                 }
 
                 RequireType(arg.Type, TsType.Number(), unary.Operand, ctx, "数值一元运算");
+                if (arg.Expr is LiteralExpr { Value: double value }) {
+                    return Make(new LiteralExpr { Value = unary.Op == "-" ? -value : value }, TsType.Number(), loc);
+                }
+
                 return Make(new UnaryExpr { Op = unary.Op, Arg = arg.Expr }, TsType.Number(), loc);
             }
             case BinaryExprAst binary:

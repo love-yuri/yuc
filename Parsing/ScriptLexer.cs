@@ -213,11 +213,12 @@ public sealed class ScriptLexer {
             char ch = _source[_pos];
             if (ch == quote) {
                 _pos++;
+                string raw = _source[start.._pos];
                 _tokens.Add(new Token {
                     Kind = TokenKind.String,
-                    Text = sb.ToString(),
+                    Text = raw,
                     StringValue = sb.ToString(),
-                    Raw = _source.Substring(start, _pos - start),
+                    Raw = raw,
                     Start = start,
                     End = _pos
                 });
@@ -253,12 +254,13 @@ public sealed class ScriptLexer {
             char ch = _source[_pos];
             if (ch == '`') {
                 _pos++;
+                string raw = _source[start.._pos];
                 var content = sb.ToString();
                 _tokens.Add(new Token {
                     Kind = TokenKind.TemplateString,
-                    Text = content,
+                    Text = raw,
                     StringValue = content,
-                    Raw = _source.Substring(start, _pos - start),
+                    Raw = raw,
                     TemplateHasSubstitution = hasSubstitution,
                     Start = start,
                     End = _pos

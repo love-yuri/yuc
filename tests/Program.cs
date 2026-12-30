@@ -564,6 +564,39 @@ public static class Program
                 }
                 finally { Cleanup(dir); }
             });
+            await Test("嵌套 DTO 按字段依赖输出，脚本与模板的浮点取余使用 fmod", async () =>
+            {
+                var dir = TempDir();
+                try {
+                    WriteFile(dir, "app.vue", """
+                        <script setup lang="ts">
+                        import { ref } from 'yuri-ui'
+                        const props = defineProps<{ demos: { lines: { text: string }[] }[] }>()
+                        const n = ref(-7.5)
+                        const op = ref('+')
+                        function next(): void {
+                          n.value %= 3
+                          op.value = op.value === '-' ? '!' : '+'
+                        }
+                        </script>
+                        <template>
+                          <VBox>
+                            <Button @click="next">{{ op }} {{ n % 2 }}</Button>
+                            <VBox v-for="(demo, i) in demos" :key="i">
+                              <Label v-for="(line, i) in demo.lines" :key="i">{{ i + 1 }} {{ line.text }}</Label>
+                            </VBox>
+                          </VBox>
+                        </template>
+                        """);
+                    var r = await Run(["build", "app.vue", "--out", "gen"], dir);
+                    Require(r.Code == 0, r.Stderr);
+                    var cpp = File.ReadAllText(Path.Combine(dir, "gen", "app.cppm"));
+                    int child = cpp.IndexOf("struct AppDemoLine {", StringComparison.Ordinal);
+                    Require(child >= 0 && child < cpp.IndexOf("struct AppDemo {", StringComparison.Ordinal), cpp);
+                    Require(cpp.Split("std::fmod(").Length == 3, cpp);
+                    Require(cpp.Contains("double i_1) -> double { return i_1; }") && cpp.Contains("((i_1) + (1.0))"), cpp);
+                } finally { Cleanup(dir); }
+            });
             await Test("列表借用属性，按值捕获用到的行变量，下标与字段在同一次求值中读取", async () =>
             {
                 var dir = TempDir();
@@ -588,6 +621,8 @@ public static class Program
                     var cpp = File.ReadAllText(Path.Combine(dir, "gen", "app.cppm"));
                     Require(cpp.Contains("ForEach(self->items_)") && cpp.Contains(".key([=]("), cpp);
                     Require(cpp.Contains(".on_click([=]() { self->select(i); })"), cpp);
+                    Require(cpp.Split("[static_cast<std::size_t>(right)].title;").Length == 3, cpp);
+                    Require(cpp.Contains(".map([right = 0.0]") && cpp.Contains("ui::combine("), cpp);
                 } finally { Cleanup(dir); }
             });
             await Test("按钮共享同一类条件并按字段优先级覆盖，纯色叶节点不创建空布局", async () =>
