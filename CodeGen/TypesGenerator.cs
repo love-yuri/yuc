@@ -7,6 +7,8 @@ namespace Yuc.CodeGen;
 
 /// <summary>生成不依赖 vue/npm 的 IDE 声明与 Web Types。</summary>
 public static class TypesGenerator {
+    private const string Header = "// 本文件由 yuc types 自动生成，请勿手动修改。\n";
+
     private static string TsTypeForMeta(string type, List<string>? values = null)
     {
         return type switch {
@@ -49,23 +51,20 @@ public static class TypesGenerator {
     public static List<string> GenerateTypes(
         Metadata meta,
         string outDir,
-        bool libraryMode = true,
         string? webTypesPath = null,
-        string? modulesOutDir = null
+        bool checkOnly = false
     )
     {
-        Directory.CreateDirectory(outDir);
         var written = new List<string>();
 
         void WriteTo(string file, string content)
         {
-            string? dir = Path.GetDirectoryName(file);
-            if (!string.IsNullOrEmpty(dir)) {
-                Directory.CreateDirectory(dir);
-            }
-
-            if (!File.Exists(file) || File.ReadAllText(file) != content) {
-                File.WriteAllText(file, content, new UTF8Encoding(false));
+            if (checkOnly) {
+                if (!File.Exists(file) || File.ReadAllText(file).ReplaceLineEndings() != content.ReplaceLineEndings()) {
+                    throw new InvalidOperationException($"类型文件缺失或已过期：{file}，请重新运行 yuc types");
+                }
+            } else {
+                Cli.WriteIfChanged(file, content);
             }
 
             written.Add(file);
@@ -73,24 +72,17 @@ public static class TypesGenerator {
 
         void Write(string name, string content) => WriteTo(Path.Combine(outDir, name), content);
 
-        if (libraryMode) {
-            Write("yuri-ui.d.ts", BuildYuriUiDeclaration(meta));
-            WriteTo(webTypesPath ?? Path.Combine(outDir, "web-types.json"), IrJson.ToPretty(BuildWebTypes(meta)));
-            if (modulesOutDir is not null) {
-                WriteModuleDeclarations(meta, (name, content) => WriteTo(Path.Combine(modulesOutDir, name), content));
-            }
-            return written;
-        }
-
-        WriteModuleDeclarations(meta, Write);
+        Write("yuri-ui.d.ts", BuildYuriUiDeclaration(meta));
+        var webTypes = IrJson.ToPretty(BuildWebTypes(meta)).ReplaceLineEndings("\n");
+        WriteTo(webTypesPath ?? Path.Combine(outDir, "web-types.json"), webTypes);
         return written;
     }
 
     private static string BuildYuriUiDeclaration(Metadata meta)
     {
         var sb = new StringBuilder();
-        sb.Append("// Yuri UI 的 TypeScript 声明，随 UI 库源码提交。\n");
-        sb.Append("// 由 yuc types 从 metadata/yuri-ui.json 生成，请勿手工修改。\n\n");
+        sb.Append(Header);
+        sb.Append("// 请修改框架的 metadata/yuri-ui.json，再运行 yuc types --out types。\n\n");
 
         sb.Append("/** 可读写响应式引用；脚本读写 .value，模板自动解包。 */\n");
         sb.Append("export interface Ref<T> {\n  value: T;\n}\n\n");
@@ -206,51 +198,6 @@ public static class TypesGenerator {
         sb.Append("  }\n");
         sb.Append("}\n");
         return sb.ToString();
-    }
-
-    private static void WriteModuleDeclarations(Metadata meta, Action<string, string> write)
-    {
-        foreach ((string moduleName, var mod) in meta.Modules) {
-            string fileBase = moduleName.TrimStart('@');
-            fileBase = Regex.Replace(fileBase, "[^A-Za-z0-9]+", "-").Trim('-');
-            var lines = new StringBuilder();
-            lines.Append($"// 模块 {moduleName} 由 yuc types 从元数据生成。\n");
-            bool needRef = mod.Exports.Values.Any(e => e.Kind == "state" && e.Writable);
-            bool needReadonly = mod.Exports.Values.Any(e => e.Kind == "state" && !e.Writable);
-            if (needRef || needReadonly) {
-                var imports = new List<string>();
-                if (needRef) {
-                    imports.Add("Ref");
-                }
-
-                if (needReadonly) {
-                    imports.Add("ReadonlyRef");
-                }
-
-                lines.Append($"import type {{ {string.Join(", ", imports)} }} from 'yuri-ui';\n");
-            }
-
-            lines.Append('\n');
-            foreach ((string exportName, var info) in mod.Exports) {
-                if (info.Kind == "state") {
-                    string tsType = TsTypeForMeta(info.Type ?? "unknown");
-                    string wrapper = info.Writable ? "Ref" : "ReadonlyRef";
-                    lines.Append($"export declare const {exportName}: {wrapper}<{tsType}>;\n");
-                } else {
-                    string parameters = string.Join(", ", (info.Params ?? new List<(string Name, string Type)>())
-                        .Select(p => $"{p.Name}: {TsTypeForMeta(p.Type)}"));
-
-                    string returns = info.Returns is not null && info.Returns != "void"
-                        ? TsTypeForMeta(info.Returns)
-                        : "void";
-
-                    lines.Append($"export declare function {exportName}({parameters}): {returns};\n");
-                }
-            }
-
-            var fileName = $"{(fileBase.Length > 0 ? fileBase : "modules")}.d.ts";
-            write(fileName, lines.ToString());
-        }
     }
 
     private static JsonObject BuildWebTypes(Metadata meta)

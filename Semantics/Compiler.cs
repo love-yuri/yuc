@@ -52,7 +52,7 @@ public sealed class Compiler {
     {
         _options = options;
         _meta = options.Metadata ??
-                MetadataLoader.Load(options.MetadataPath, Environment.CurrentDirectory, options.Root);
+                MetadataLoader.Load(options.MetadataPath, Environment.CurrentDirectory);
     }
 
     public List<Diagnostic> Diagnostics => _diags.Items;
@@ -160,6 +160,7 @@ public sealed class Compiler {
         var rootBlock = block ?? blocksMap.Values.FirstOrDefault();
         var ir = new UIIR {
             FormatVersion = 1,
+            PreviewModules = _meta.Modules,
             Build = _options.BuildNumber,
             Root = rootBlock?.Id ?? "",
             Blocks = blocksMap
@@ -397,6 +398,10 @@ public sealed class Compiler {
             StyleRules = styleRules,
             Preview = preview,
             Imports = imports,
+            NativeBindings = string.Join("\n", analyzer.Output.AppImports.Values.SelectMany(import =>
+                import.Info.Overloads.Prepend(import.Info).Select(e =>
+                    $"{_meta.Modules[import.Module].CppModule}:{e.Cpp}:{e.Returns}:{string.Join(",", e.Params ?? [])}:{e.RequiredArgs}"))),
+            TextFiles = analyzer.Output.TextFiles,
             SourceFile = absFile
         };
     }

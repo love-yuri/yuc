@@ -5,6 +5,7 @@ namespace Yuc.Semantics;
 
 public sealed class ScriptOutput {
     public Dictionary<string, (string Module, string ExportName, MetadataModuleExport Info)> AppImports = new();
+    public List<string> TextFiles = new();
     public string? EmitAlias;
     public List<EmitDecl> Emits = new();
     public List<FunctionDecl> Functions = new();
@@ -375,7 +376,7 @@ public sealed class ScriptAnalyzer {
                 start,
                 end,
                 $"未知模块 \"{moduleName}\"",
-                "只能在元数据中登记业务模块，或导入 yuri-ui 与局部 .vue 组件"
+                "检查 src 下的 export module 声明或框架依赖目录"
             );
 
             return;
@@ -1967,7 +1968,7 @@ public sealed class ScriptAnalyzer {
             string name = ident.Name;
             var sym = Lookup(name, ctx.Scope);
             if (sym is null) {
-                return CallFail($"未知函数 \"{name}\"", "只能调用脚本中声明的函数、emit 或元数据登记的命令");
+                return CallFail($"未知函数 \"{name}\"", "只能调用脚本中声明的函数、emit 或C++ 导出的函数");
             }
 
             if (sym is FunctionSymbol fn) {
@@ -2057,10 +2058,11 @@ public sealed class ScriptAnalyzer {
 
             if (sym is ModuleExportSymbol moduleExport) {
                 var info = moduleExport.Info;
-                var parameters = info.Params ?? new List<(string Name, string Type)>();
-                if (node.Args.Count != parameters.Count) {
+                var candidates = info.Overloads.Prepend(info)
+                    .Where(e => node.Args.Count >= e.RequiredArgs && node.Args.Count <= e.Params!.Count).ToList();
+                if (candidates.Count == 0) {
                     return CallFail(
-                        $"命令 \"{moduleExport.ExportName}\" 需要 {parameters.Count} 个参数，实际传入 {node.Args.Count} 个"
+                        $"命令 \"{moduleExport.ExportName}\" 没有接受 {node.Args.Count} 个参数的重载"
                     );
                 }
 
@@ -2071,7 +2073,7 @@ public sealed class ScriptAnalyzer {
                         return CallFail("命令调用暂不支持展开参数");
                     }
 
-                    var expected = TypeOps.MetadataType(parameters[i].Type);
+                    var expected = TypeOps.MetadataType(candidates[0].Params![i].Type);
                     var argCtx = ctx.Clone();
                     argCtx.Expected = expected;
                     var lowered = LowerExpression(arg, argCtx);
@@ -2079,16 +2081,25 @@ public sealed class ScriptAnalyzer {
                         return null;
                     }
 
-                    RequireType(lowered.Type, expected, arg, ctx, $"命令 {moduleExport.ExportName} 的第 {i + 1} 个参数");
+                    candidates.RemoveAll(e => !TypeOps.IsAssignable(lowered.Type, TypeOps.MetadataType(e.Params![i].Type)));
+                    if (candidates.Count == 0) {
+                        RequireType(lowered.Type, expected, arg, ctx, $"命令 {moduleExport.ExportName} 的第 {i + 1} 个参数");
+                        return null;
+                    }
                     args.Add(lowered.Expr);
                 }
 
-                var returnType = TypeOps.MetadataType(info.Returns ?? "void");
+                if (candidates.Any(e => e.Cpp != candidates[0].Cpp)) {
+                    return CallFail($"不同 C++ 命名空间中有多个匹配的函数 {moduleExport.ExportName}，请使用不同的导出名");
+                }
+
+                var returnType = TypeOps.MetadataType(candidates[0].Returns ?? "void");
                 return Make(
                     new CallExpr {
                         Call = new CallInfo {
                             Kind = "command",
                             Name = moduleExport.ExportName,
+                            CppName = candidates[0].Cpp,
                             Module = moduleExport.Module
                         },
                         Args = args
@@ -2199,7 +2210,7 @@ public sealed class ScriptAnalyzer {
             );
         }
 
-        return CallFail("暂不支持这种函数调用形式", "只允许调用命名函数、emit 或元数据登记的命令");
+        return CallFail("暂不支持这种函数调用形式", "只允许调用命名函数、emit 或C++ 导出的函数");
     }
 
     private bool RequireType(TsType actual, TsType expected, AstNode node, LowerCtx ctx, string contextLabel)
@@ -2480,7 +2491,7 @@ public sealed class ScriptAnalyzer {
                     absoluteStartOffset,
                     absoluteStartOffset + code.Length,
                     $"未知事件处理函数 \"{name}\"",
-                    "事件只能连接脚本中声明的函数、emit 或元数据登记的命令"
+                    "事件只能连接脚本中声明的函数、emit 或C++ 导出的函数"
                 );
 
                 return null;
@@ -2507,7 +2518,7 @@ public sealed class ScriptAnalyzer {
 
             if (sym is ModuleExportSymbol moduleExport) {
                 var parameters = moduleExport.Info.Params ?? new List<(string Name, string Type)>();
-                if (parameters.Count != 0) {
+                if (!moduleExport.Info.Overloads.Prepend(moduleExport.Info).Any(e => e.RequiredArgs == 0)) {
                     Report(
                         absoluteStartOffset,
                         absoluteStartOffset + code.Length,

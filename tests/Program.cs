@@ -246,6 +246,171 @@ public static class Program
                 }
                 finally { Cleanup(dir); }
             });
+            await Test("依赖目录中的框架与外层应用分别生成类型", async () =>
+            {
+                var app = TempDir();
+                try
+                {
+                    var lib = Path.Combine(app, "libs", "yuri-ui");
+                    WriteFile(lib, "cmake/yuri-ui-views.cmake", "");
+                    WriteFile(lib, "metadata/yuri-ui.json", """{ "version": 1 }""");
+                    WriteFile(app, "metadata/yuri-ui.json", """
+                        {
+                          "sdk": { "exports": { "localToApp": { "signature": "function localToApp(): number" } } },
+                          "modules": { "@app/stale": { "exports": {} } }
+                        }
+                        """);
+                    WriteFile(app, "src/demo.cppm", "export module demo; export void test();");
+                    var framework = await Run(["types"], lib);
+                    Require(framework.Code == 0, framework.Stderr);
+                    var sdk = Path.Combine(lib, "types", "yuri-ui.d.ts");
+                    Require(!File.ReadAllText(sdk).Contains("localToApp"), "框架声明混入了应用 API");
+                    Require(!File.Exists(Path.Combine(lib, "generated", "types", "app-demo.d.ts")) &&
+                        !File.Exists(Path.Combine(app, "tsconfig.json")), "框架生成时不应读取或更新应用配置");
+                    var application = await Run(["types"], app);
+                    Require(application.Code == 0, application.Stderr);
+                    var module = Path.Combine(app, "generated", "types", "app-demo.d.ts");
+                    Require(File.ReadLines(module).First().Contains("自动生成，请勿手动修改"), module);
+                    Require(!File.Exists(Path.Combine(app, "generated", "types", "app-stale.d.ts")), "旧 JSON 不能声明 C++ 模块");
+                    Require(!File.Exists(Path.Combine(app, "generated", "types", "yuri-ui.d.ts")), "重复生成了框架类型");
+                    var ok = await Run(["types", "--check"], app);
+                    Require(ok.Code == 0, ok.Stderr);
+                    File.WriteAllText(module, "stale");
+                    var stale = await Run(["types", "--check"], app);
+                    Require(stale.Code == 1 && File.ReadAllText(module) == "stale", "应用类型检查应只读");
+                }
+                finally { Cleanup(app); }
+            });
+            await Test("应用与框架均没有 Vue 元数据时，types 仍能发现两个项目的 C++ 导出", async () =>
+            {
+                var app = TempDir();
+                try
+                {
+                    WriteFile(app, "libs/yuri-ui/cmake/yuri-ui-views.cmake", "");
+                    WriteFile(app, "libs/yuri-ui/src/platform.cppm",
+                        "export module yuri.platform; export bool available();");
+                    WriteFile(app, "src/app.cppm", "export module support; export struct Status { bool ok; };");
+                    var run = await Run(["types"], app);
+                    var types = Path.Combine(app, "generated", "types");
+                    Require(run.Code == 0 && File.ReadAllText(Path.Combine(types, "yuri-platform.d.ts")).Contains("available(): boolean") &&
+                        File.ReadAllText(Path.Combine(types, "app-support.d.ts")).Contains("ok: boolean"), run.Stderr);
+                }
+                finally { Cleanup(app); }
+            });
+            await Test("C++ 导出无需 JSON，合并分区并按源文件增量生成和安全清理", async () =>
+            {
+                var app = TempDir();
+                try
+                {
+                    WriteFile(app, "metadata/yuri-ui.json", "invalid");
+                    var main = WriteFile(app, "src/support/demo.cppm", """
+                        export module demo.support;
+                        export import :data;
+                        void hidden();
+                        export namespace app::support {
+                          using Count = std::uint32_t;
+                          class Service {
+                            int secret;
+                          public:
+                            explicit Service(int n) : secret{n} {}
+                            static bool ready();
+                            struct Stats { Count count; };
+                            Stats stats() const;
+                            Service &operator=(const Service &) = delete;
+                            std::string name() const;
+                          private:
+                            void hidden();
+                          };
+                          bool send(const std::string &source, int count = 1);
+                          bool send(int value);
+                        }
+                        // export void fake();
+                        """);
+                    var part = WriteFile(app, "src/data.cppm", """
+                        export module demo.support:data;
+                        export { struct Point { int x, y; std::vector<double> values; }; }
+                        """);
+                    var helper = WriteFile(app, "src/test_export.cppm",
+                        "export module test_export; export class Later; class Later { public: void run(); }; export void test() {}");
+                    WriteFile(app, "src/generated/old.cppm", "export module stale; export void fake();");
+                    WriteFile(app, "generated/cppm/view.cppm", "export module view; export void fake();");
+                    var run = await Run(["types"], app);
+                    Require(run.Code == 0 && run.Stdout.Contains("解析 3 个"), run.Stderr + run.Stdout);
+                    var types = Path.Combine(app, "generated", "types");
+                    var demo = Path.Combine(types, "app-demo.support.d.ts");
+                    var test = Path.Combine(types, "app-test_export.d.ts");
+                    var code = File.ReadAllText(demo);
+                    Require(Directory.GetFiles(types).Length == 2 && code.Contains("class Service") &&
+                        code.Contains("constructor(n: number)") && code.Contains("static ready(): boolean") &&
+                        code.Contains("type Count = number") && !code.Contains("operator:") &&
+                        code.Contains("stats(): Service.Stats") && code.Contains("count: Count") &&
+                        code.Contains("name(): string") && !code.Contains("secret") && !code.Contains("hidden") &&
+                        !code.Contains("fake") && code.Contains("class Point") && code.Contains("x: number") &&
+                        code.Contains("y: number") && code.Contains("values: Array<number>") &&
+                        code.Contains("send(source: string, count?: number): boolean") &&
+                        code.Contains("send(value: number): boolean"), code);
+                    Require(File.ReadAllText(test).Contains("run(): void"), "缺少前置声明之后的公开方法");
+                    var stamp = File.GetLastWriteTimeUtc(test);
+                    var repeat = await Run(["types"], app);
+                    Require(repeat.Code == 0 && repeat.Stdout.Contains("解析 0 个"), repeat.Stderr + repeat.Stdout);
+                    File.AppendAllText(part, "\nexport void refresh();");
+                    var change = await Run(["types"], app);
+                    Require(change.Code == 0 && change.Stdout.Contains("解析 1 个") &&
+                        File.ReadAllText(demo).Contains("refresh()") && File.GetLastWriteTimeUtc(test) == stamp, change.Stdout);
+                    File.AppendAllText(test, "// local");
+                    File.Delete(main);
+                    File.Delete(part);
+                    File.Delete(helper);
+                    var remove = await Run(["types"], app);
+                    Require(remove.Code == 0 && !File.Exists(demo) && File.ReadAllText(test).EndsWith("// local"), remove.Stderr);
+                }
+                finally { Cleanup(app); }
+            });
+            await Test("build 使用真实模块名与命名空间，只重建引用已变更签名的视图", async () =>
+            {
+                var app = TempDir();
+                try
+                {
+                    WriteFile(app, "src/test_export.cppm", "export module test_export; export void test() {}");
+                    var helper = WriteFile(app, "src/api.cppm", """
+                        export module api;
+                        export namespace a { bool send(const std::string &source, int count = 1); }
+                        """);
+                    WriteFile(app, "src/all.cppm", "export module all; export import api;");
+                    WriteFile(app, "src/app.vue", """
+                        <script setup lang="ts">
+                        import { test } from '@app/test_export'
+                        import { send } from '@app/all'
+                        function copy(): void { test(); send('ok') }
+                        </script>
+                        <template><Button @click="copy">Copy</Button></template>
+                        """);
+                    WriteFile(app, "src/other.vue", "<template><Label>other</Label></template>");
+                    string[] args = ["build", "src/app.vue", "src/other.vue", "--root", "src"];
+                    var first = await Run(args, app);
+                    Require(first.Code == 0, first.Stderr);
+                    var source = Path.Combine(app, "generated", "cppm", "app.cppm");
+                    var code = File.ReadAllText(source);
+                    Require(code.Contains("import test_export;") && code.Contains("::test();") &&
+                        code.Contains("import all;") && code.Contains("a::send("), code);
+                    Require(File.Exists(Path.Combine(app, "generated", "types", "app-test_export.d.ts")), first.Stdout);
+                    var repeat = await Run(args, app);
+                    Require(repeat.Code == 0 && repeat.Stdout.Contains("生成 0/2"), repeat.Stderr + repeat.Stdout);
+                    File.AppendAllText(helper, "\nexport void unrelated();");
+                    var unrelated = await Run(args, app);
+                    Require(unrelated.Code == 0 && unrelated.Stdout.Contains("生成 0/2"), unrelated.Stderr + unrelated.Stdout);
+                    File.WriteAllText(helper, File.ReadAllText(helper).Replace("namespace a ", "namespace changed "));
+                    var modified = await Run(args, app);
+                    Require(modified.Code == 0 && modified.Stdout.Contains("生成 1/2") &&
+                        File.ReadAllText(source).Contains("changed::send("), modified.Stderr + modified.Stdout);
+                    File.WriteAllText(helper, "export module api; export void renamed();");
+                    var broken = await Run(args, app);
+                    var types = File.ReadAllText(Path.Combine(app, "generated", "types", "app-api.d.ts"));
+                    Require(broken.Code != 0 && types.Contains("renamed()") && !types.Contains("send("),
+                        "Vue 调用失效时仍应同步类型");
+                }
+                finally { Cleanup(app); }
+            });
             await Test("build 生成 C++ 模块、IR 和依赖清单，内容未变时保留时间戳", async () =>
             {
                 var dir = TempDir();
@@ -258,6 +423,8 @@ public static class Program
                     var song = Path.Combine(outDir, "examples", "song_item.cppm");
                     Require(File.Exists(example) && File.Exists(song), "缺少生成模块");
                     var text = File.ReadAllText(example);
+                    Require(text.StartsWith("// 本文件由 yuc 自动生成，请勿手动修改。") &&
+                        text.Contains("请修改源文件 examples/example.vue。"), "缺少视图生成提示或源路径");
                     Require(text.Contains("export module yuri.views.examples.example;"), text);
                     Require(text.Contains("import yuri.views.examples.song_item;"), text);
                     Require(text.Contains("Property<std::vector<Song>> songs_"), text);
@@ -428,24 +595,29 @@ public static class Program
                     Require(cmake.Contains("\n\nproject("), cmake);
                     Require(!cmake.Contains("OUTPUT_DIRECTORY"), "默认应生成到源码目录的 generated/，不应覆盖到构建目录");
                     var gitignore = File.ReadAllText(Path.Combine(project, ".gitignore"));
-                    Require(gitignore.Contains("src/generated/"), gitignore);
-                    var config = ProjectConfig.TryLoad(project)!;
-                    Require(config.Entry == "src/app.vue", "yuc.json entry");
-                    Require(config.LibsDir == "third_party/yuri-ui", "yuc.json libsDir");
-                    Require(config.FrameworkCommit == head, "yuc.json commit");
+                    Require(gitignore.Contains("generated/"), gitignore);
+                    Require(!File.Exists(Path.Combine(project, "yuc.json")), "不应生成 yuc.json");
                     Require(File.Exists(Path.Combine(project, "third_party", "yuri-ui", "metadata", "yuri-ui.json")), "缺少框架源码克隆");
                     Require(File.Exists(Path.Combine(project, "third_party", "yuri-ui", "uncommitted-marker.txt")), "本地工作区未提交修改未被复制");
-                    // 在项目内 check / types 能读取 yuc.json 指向的元数据
-                    var check = await Run(["check", "src/app.vue"], project);
-                    Require(check.Code == 0, check.Stderr);
-                    // 用户编辑的 tsconfig 在 types 后保留并提示差异
-                    var tsconfig = Path.Combine(project, "tsconfig.json");
-                    File.WriteAllText(tsconfig, "{\n  \"compilerOptions\": { \"strict\": true, \"paths\": { \"yuri-ui\": [\"./custom/yuri-ui.d.ts\"] } }\n}\n");
-                    var typesRun = await Run(["types", "--out", "generated/types"], project);
-                    Require(typesRun.Code == 0, typesRun.Stderr);
-                    Require(File.ReadAllText(tsconfig).Contains("./custom/yuri-ui.d.ts"), "用户 tsconfig 不应被覆盖");
-                    Require(typesRun.Stderr.Contains("tsconfig.json"), typesRun.Stderr);
-                    Require(!File.Exists(Path.Combine(project, "generated", "types", "yuri-ui.d.ts")), "项目中不应重新生成 yuri-ui.d.ts");
+                    // 在项目内 check / types 能从 CMakeLists.txt 与依赖目录自动发现元数据，不依赖环境变量
+                    var previousMetadataEnv = Environment.GetEnvironmentVariable("YUC_METADATA");
+                    Environment.SetEnvironmentVariable("YUC_METADATA", null);
+                    try {
+                        var check = await Run(["check", "src/app.vue"], project);
+                        Require(check.Code == 0, check.Stderr);
+                        // 用户编辑的 tsconfig 在 types 后保留并提示差异
+                        var tsconfig = Path.Combine(project, "tsconfig.json");
+                        File.WriteAllText(tsconfig,
+                            "{\n  \"compilerOptions\": { \"strict\": true, \"paths\": { \"yuri-ui\": [\"./custom/yuri-ui.d.ts\"] } }\n}\n");
+                        var typesRun = await Run(["types", "--out", "generated/types"], project);
+                        Require(typesRun.Code == 0, typesRun.Stderr);
+                        Require(File.ReadAllText(tsconfig).Contains("./custom/yuri-ui.d.ts"), "用户 tsconfig 不应被覆盖");
+                        Require(typesRun.Stderr.Contains("tsconfig.json"), typesRun.Stderr);
+                        Require(!File.Exists(Path.Combine(project, "generated", "types", "yuri-ui.d.ts")),
+                            "项目中不应重新生成 yuri-ui.d.ts");
+                    } finally {
+                        Environment.SetEnvironmentVariable("YUC_METADATA", previousMetadataEnv);
+                    }
 
                     // 非空目录拒绝覆盖并保留文件
                     var nonEmpty = Path.Combine(dir, "existing");

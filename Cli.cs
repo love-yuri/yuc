@@ -74,16 +74,16 @@ public static class Cli {
         return """
                用法：
                  yuc check <file.vue...> [--root dir] [--metadata file] [--shorthand]
-                 yuc types --out <dir> [--metadata file]
-                 yuc build <file.vue...> --out <dir> [--root dir] [--single] [--depfile file]
+                 yuc types [--out <dir>] [--metadata file] [--check]
+                 yuc build <file.vue...> [--out <dir>] [--root dir] [--single] [--depfile file]
                  yuc ir <file.vue...> [--out file.json] [--root dir]
-                 yuc plan <file.vue...> --out <dir> [--root dir]
+                 yuc plan <file.vue...> [--out <dir>] [--root dir]
                  yuc watch <file.vue...> [--preview] [--out dir] [--root dir] [--port n]
                  yuc create <name> [--output dir] [--libs-dir dir] [--repo url-or-path] [--ref tag-or-commit]
 
                说明：
                  check       校验单文件组件、导入组件与样式，失败时返回非零状态；--shorthand 仅启用 void 函数声明写法
-                 types       生成 yuri-ui.d.ts、web-types.json 和业务模块声明
+                 types       从 C++ 源码生成模块声明，框架另生成 Vue 类型和 Web Types，--check 只检查是否同步
                  build       生成 C++23 模块（.cppm）和 manifest.json；内容未变时保留文件时间戳
                  ir          输出经过校验的共享 UI IR（JSON），供预览器读取
                  plan        以 JSON 输出生成文件与依赖，供 CMake 配置阶段使用
@@ -163,36 +163,24 @@ public static class Cli {
     public static List<string> ResolveFiles(ParsedArgs args)
     {
         if (args.Positional.Count == 0) {
-            var config = ProjectConfig.TryLoadFromDirectory(Environment.CurrentDirectory);
-            if (config is not null && File.Exists(config.EntryPath)) {
-                return [config.EntryPath];
-            }
-
             throw new InvalidOperationException("缺少 .vue 文件参数");
         }
 
         return args.Positional.Select(p => Path.GetFullPath(p)).ToList();
     }
 
-    public static string? ProjectRootForMetadata()
-    {
-        return ProjectConfig.FindProjectRoot(Environment.CurrentDirectory);
-    }
-
     public static Metadata LoadMetadataFor(ParsedArgs args, string? cwd = null)
     {
         cwd ??= Environment.CurrentDirectory;
         args.Options.TryGetValue("metadata", out string? explicitPath);
-        string? projectRoot = ProjectConfig.FindProjectRoot(cwd);
-        return MetadataLoader.Load(explicitPath, cwd, projectRoot);
+        return MetadataLoader.Load(explicitPath, cwd);
     }
 
     public static string ResolveMetadataPathFor(ParsedArgs args, string? cwd = null)
     {
         cwd ??= Environment.CurrentDirectory;
         args.Options.TryGetValue("metadata", out string? explicitPath);
-        string? projectRoot = ProjectConfig.FindProjectRoot(cwd);
-        return MetadataLoader.ResolveMetadataPath(explicitPath, cwd, projectRoot);
+        return MetadataLoader.ResolveMetadataPath(explicitPath, cwd);
     }
 
     public static bool WriteIfChanged(string file, string content)
@@ -213,6 +201,9 @@ public static class Cli {
     public static string OutputFor(string rootOut, string id)
     {
         string rel = Regex.Replace(id, @"\.vue$", ".cppm", RegexOptions.IgnoreCase);
+        if (Path.IsPathRooted(rel) || rel.Split('/').Contains("..")) {
+            throw new InvalidOperationException($"组件 {id} 位于 --root 之外，请指定共同的源码根目录");
+        }
         return Path.GetFullPath(Path.Combine(rootOut, rel.Replace('/', Path.DirectorySeparatorChar)));
     }
 
@@ -239,21 +230,28 @@ public static class Cli {
     private static int CommandTypes(ParsedArgs args, TextWriter stdout, TextWriter stderr)
     {
         string cwd = Environment.CurrentDirectory;
-        string outDir =
-            Path.GetFullPath(args.Options.TryGetValue("out", out string? outValue) ? outValue : "generated/types", cwd);
-
-        var meta = LoadMetadataFor(args);
-        // 有 yuc.json 的应用项目只刷新业务模块声明；UI 库自身生成完整的 yuri-ui.d.ts 与 web-types.json
-        bool libraryMode = ProjectConfig.FindProjectRoot(cwd) is null;
-        string? webTypesPath = libraryMode ? Path.Combine(cwd, "web-types.json") : null;
-        string? modulesOutDir = libraryMode ? Path.Combine(cwd, "generated", "types") : null;
-        var files = TypesGenerator.GenerateTypes(meta, outDir, libraryMode, webTypesPath, modulesOutDir);
-        stdout.WriteLine($"已生成类型声明：{Compiler.ToPosixPath(outDir)}");
-        foreach (string file in files) {
-            stdout.WriteLine($"  {Compiler.ToPosixPath(Path.GetRelativePath(cwd, file))}");
+        bool frameworkRoot = ProjectLayout.IsFrameworkRoot(cwd) &&
+            File.Exists(Path.Combine(cwd, "metadata", "yuri-ui.json"));
+        bool checkOnly = args.Flags.Contains("check");
+        var native = NativeProject.Discover(cwd);
+        bool libraryMode = frameworkRoot || (ProjectLayout.FindProjectRoot(cwd) is null &&
+            !Directory.Exists(Path.Combine(cwd, "src")) && native.Inputs.Count == 0 &&
+            (args.Options.ContainsKey("metadata") || args.Options.ContainsKey("out")));
+        string defaultDir = libraryMode ? "types" : native.TypeDirectory;
+        string outDir = Path.GetFullPath(args.Options.GetValueOrDefault("out", defaultDir), cwd);
+        if (libraryMode) {
+            var ui = MetadataLoader.LoadFile(ResolveMetadataPathFor(args));
+            TypesGenerator.GenerateTypes(ui, outDir, Path.Combine(cwd, "web-types.json"), checkOnly);
         }
 
-        TypesTsconfigSupport.EnsureProjectTsconfig(cwd, stdout, stderr);
+        var files = libraryMode && checkOnly ? [] : native.Generate(libraryMode ? native.TypeDirectory : outDir, checkOnly);
+        stdout.WriteLine(checkOnly ? "类型声明已同步" :
+            $"类型声明已更新：{Compiler.ToPosixPath(outDir)}，C++ 模块 {files.Count} 个，解析 {native.Parsed} 个源文件");
+
+        if (!checkOnly && (libraryMode || ProjectLayout.FindProjectRoot(cwd) is not null)) {
+            TypesTsconfigSupport.EnsureProjectTsconfig(cwd, stdout, stderr);
+        }
+
         return 0;
     }
 
@@ -263,9 +261,15 @@ public static class Cli {
         string root = ResolveRoot(args);
         var files = ResolveFiles(args);
         string outDir =
-            Path.GetFullPath(args.Options.TryGetValue("out", out string? outValue) ? outValue : "build/generated", cwd);
+            args.Options.TryGetValue("out", out string? outValue) ? Path.GetFullPath(outValue, cwd)
+                : Path.Combine(ProjectLayout.FindProjectRoot(cwd) ?? cwd, "generated", "cppm");
 
         var meta = LoadMetadataFor(args);
+        // 即使已有 Vue 调用因签名变化而报错，编辑器仍须拿到最新 C++ 声明。
+        var native = meta.Native!;
+        List<string> typeFiles = !args.Options.ContainsKey("out") || ProjectLayout.FindProjectRoot(cwd) is not null ||
+            ProjectLayout.IsFrameworkRoot(cwd) || Directory.Exists(Path.Combine(cwd, "src"))
+            ? native.Generate(native.TypeDirectory) : [];
         var compiler = new Compiler(new CompilerOptions {
             Root = root,
             Metadata = meta,
@@ -291,12 +295,13 @@ public static class Cli {
 
         bool single = args.Flags.Contains("single");
         var emitBlocks = single ? entryBlocks : allBlocks;
+        var views = new ViewCache(outDir, files, allBlocks, meta, ResolveMetadataPathFor(args), args.Flags.Contains("shorthand"), single);
+        int generated = 0;
         var emittedOutputs = new List<string>();
         var modules = new JsonArray();
         foreach (var block in emitBlocks) {
             string output = OutputFor(outDir, block.Id);
-            string content = CppGenerator.GenerateModule(block, meta);
-            WriteIfChanged(output, content);
+            if (views.Generate(block, meta, output)) generated++;
             emittedOutputs.Add(output);
             IrJson.AddNode(modules, new JsonObject {
                 ["id"] = block.Id,
@@ -309,10 +314,15 @@ public static class Cli {
             });
         }
 
+        views.Save();
         var manifest = new JsonObject {
             ["formatVersion"] = 1,
             ["root"] = entryBlocks.Count > 0 ? entryBlocks[0].Id : "",
-            ["modules"] = modules
+            ["modules"] = modules,
+            ["nativeSources"] = new JsonArray(native.Inputs.Select(p => (JsonNode?)JsonValue.Create(p)).ToArray()),
+            ["typeFiles"] = new JsonArray(typeFiles.Select(p => (JsonNode?)JsonValue.Create(p)).ToArray()),
+            ["textFiles"] = new JsonArray(allBlocks.SelectMany(b => b.TextFiles).Concat(meta.ExtraFiles).Distinct()
+                .Select(path => (JsonNode?)JsonValue.Create(path)).ToArray())
         };
 
         WriteIfChanged(Path.Combine(outDir, "manifest.json"), IrJson.ToPretty(manifest));
@@ -331,13 +341,17 @@ public static class Cli {
                 deps.Add(metadataFile);
             }
 
+            foreach (string path in native.Inputs.Concat(meta.ExtraFiles)) {
+                if (seen.Add(path)) deps.Add(path);
+            }
+
             string escapedOutputs = string.Join(" ", emittedOutputs.Select(EscapeDep));
             string escapedDeps = string.Join(" ", deps.Select(EscapeDep));
             var line = $"{escapedOutputs}: {escapedDeps}\n";
             WriteIfChanged(Path.GetFullPath(depfile, cwd), line);
         }
 
-        stdout.WriteLine($"生成 {emitBlocks.Count} 个模块到 {Compiler.ToPosixPath(outDir)}");
+        stdout.WriteLine($"生成 {generated}/{emitBlocks.Count} 个视图模块，解析 {native.Parsed} 个 C++ 文件，输出到 {Compiler.ToPosixPath(outDir)}");
         return 0;
     }
 
@@ -382,6 +396,7 @@ public static class Cli {
 
         var ir = new UIIR {
             FormatVersion = 1,
+            PreviewModules = meta.Modules,
             Build = buildNumber,
             Root = rootBlock?.Id ?? "",
             Blocks = allLoaded
@@ -449,7 +464,8 @@ public static class Cli {
         string root = ResolveRoot(args);
         var files = ResolveFiles(args);
         string outDir =
-            Path.GetFullPath(args.Options.TryGetValue("out", out string? outValue) ? outValue : "build/generated", cwd);
+            args.Options.TryGetValue("out", out string? outValue) ? Path.GetFullPath(outValue, cwd)
+                : Path.Combine(ProjectLayout.FindProjectRoot(cwd) ?? cwd, "generated", "cppm");
 
         var meta = LoadMetadataFor(args);
         var compiler = new Compiler(new CompilerOptions {
@@ -502,6 +518,9 @@ public static class Cli {
             ["root"] = root,
             ["out"] = outDir,
             ["metadata"] = metadataFile,
+            ["nativeSources"] = new JsonArray(meta.Native!.Inputs.Select(p => (JsonNode?)JsonValue.Create(p)).ToArray()),
+            ["typeFiles"] = new JsonArray(meta.Native.Modules.Values.Select(m =>
+                (JsonNode?)JsonValue.Create(Path.Combine(meta.Native.TypeDirectory, m.FileName))).ToArray()),
             ["modules"] = modules
         };
 
@@ -531,11 +550,13 @@ public static class TypesTsconfigSupport {
                        "noEmit": true,
                        "paths": {
                          "yuri-ui": ["./types/yuri-ui.d.ts"],
+                         "@yuri/*": ["./generated/types/yuri-*", "../../generated/types/yuri-*"],
                          "@app/*": ["./generated/types/app-*", "../../generated/types/app-*"]
                        }
                      },
                      "include": [
                        "types/**/*.d.ts",
+                       "generated/types/**/*.d.ts",
                        "examples/**/*.vue",
                        "test/fixtures/**/*.vue"
                      ]
@@ -548,7 +569,12 @@ public static class TypesTsconfigSupport {
                    "extends": "./{{libsDir}}/tsconfig.json",
                    "compilerOptions": {
                      "composite": false,
-                     "noEmit": true
+                     "noEmit": true,
+                     "paths": {
+                       "yuri-ui": ["./{{libsDir}}/types/yuri-ui.d.ts"],
+                       "@app/*": ["./generated/types/app-*"],
+                       "@yuri/*": ["./generated/types/yuri-*"]
+                     }
                    },
                    "include": [
                      "src/**/*.vue",
@@ -561,7 +587,7 @@ public static class TypesTsconfigSupport {
 
     public static void EnsureProjectTsconfig(string cwd, TextWriter stdout, TextWriter stderr)
     {
-        string? projectRoot = ProjectConfig.FindProjectRoot(cwd);
+        string? projectRoot = ProjectLayout.FindProjectRoot(cwd);
         if (projectRoot is null) {
             // 框架仓库：tsconfig 缺失时生成库配置；存在时保留用户编辑
             if (!File.Exists(Path.Combine(cwd, "tsconfig.json")) &&
@@ -573,8 +599,7 @@ public static class TypesTsconfigSupport {
             return;
         }
 
-        var config = ProjectConfig.TryLoad(projectRoot);
-        string libsDir = config?.LibsDir ?? "libs/yuri-ui";
+        string libsDir = ProjectLayout.FindRelativeFrameworkDir(projectRoot) ?? "libs/yuri-ui";
         string configPath = Path.Combine(projectRoot, "tsconfig.json");
         if (!File.Exists(configPath)) {
             Cli.WriteIfChanged(configPath, DefaultTsconfig(false, libsDir));

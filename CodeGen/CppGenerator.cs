@@ -561,7 +561,8 @@ public static class CppGenerator {
         {
             var b = _block;
             var lines = new List<string>();
-            lines.Add("// 由 yuc 从 .vue 单文件组件生成，请修改源 .vue 文件。");
+            lines.Add("// 本文件由 yuc 自动生成，请勿手动修改。");
+            lines.Add($"// 请修改源文件 {b.Id.ReplaceLineEndings(" ")}。");
             lines.Add("");
             lines.Add($"export module {b.ModuleName};");
             lines.Add("");
@@ -741,7 +742,7 @@ public static class CppGenerator {
                     return [$"{target}.set({target}.get() {op} {FormatDouble(Math.Abs(update.Delta))});"];
                 }
                 case ExprStmt exprStmt:
-                    return [$"{EmitValue(exprStmt.Value, ctx)};"];
+                    return [EmitEffect(exprStmt.Value, ctx)];
                 case IfStmt ifStmt: {
                     var lines = new List<string>();
                     lines.Add($"if ({EmitValue(ifStmt.Test, ctx)}) {{");
@@ -778,6 +779,15 @@ public static class CppGenerator {
                 RefTargetAppState a => $"{prefix}{AppNamespace(a.Module)}::{AppStateAccessor(a.Module, a.Name)}()",
                 _ => prefix
             };
+        }
+
+        // 表达式语句和事件回调只执行副作用，显式丢弃原生命令的返回值。
+        private string EmitEffect(Expr expr, GenCtx ctx)
+        {
+            string code = EmitValue(expr, ctx);
+            return expr is CallExpr { Call.Kind: "command" } && expr.Type.Kind != TypeKind.Void
+                ? $"static_cast<void>({code});"
+                : $"{code};";
         }
 
         private string EmitValue(Expr expr, GenCtx ctx)
@@ -910,8 +920,8 @@ public static class CppGenerator {
 
             if (call.Kind == "command" && call.Module is not null) {
                 string ns = AppNamespace(call.Module);
-                string name = AppCommandName(call.Module, call.Name);
-                return $"{ns}::{name}({args})";
+                string name = call.CppName ?? AppCommandName(call.Module, call.Name);
+                return ns.Length == 0 ? $"{name}({args})" : $"{ns}::{name}({args})";
             }
 
             return $"({args})";

@@ -35,6 +35,8 @@ public sealed class MetadataModuleAction {
 }
 
 public sealed class MetadataModuleExport {
+    public int RequiredArgs;
+    public List<MetadataModuleExport> Overloads = new();
     public string? Cpp;
     public string? Getter;
     public bool HasPreviewInitial;
@@ -84,6 +86,8 @@ public sealed class StylesMetadata {
 }
 
 public sealed class Metadata {
+    internal NativeProject? Native;
+    internal List<string> ExtraFiles = [];
     public Dictionary<string, MetadataProperty> CommonProperties = new();
     public List<MetadataComponent> Components = new();
     public Dictionary<string, MetadataMarkup> Markup = new();
@@ -108,8 +112,7 @@ public static class MetadataLoader {
     /**
      * 从给定路径解析或搜索元数据文件。
      */
-    public static string ResolveMetadataPath(string? explicitPath, string? workingDirectory = null,
-        string? projectRoot = null)
+    public static string ResolveMetadataPath(string? explicitPath, string? workingDirectory = null)
     {
         string cwd = workingDirectory ?? Environment.CurrentDirectory;
         var candidates = new List<string>();
@@ -117,12 +120,10 @@ public static class MetadataLoader {
             candidates.Add(Path.GetFullPath(explicitPath, cwd));
         }
 
-        // yuc.json 指向的框架依赖目录优先
-        if (!string.IsNullOrEmpty(projectRoot)) {
-            var config = ProjectConfig.TryLoadFromDirectory(projectRoot);
-            if (config is not null && config.TryGetFrameworkMetadataPath(projectRoot, out string fromConfig)) {
-                candidates.Add(fromConfig);
-            }
+        // 应用项目依赖目录中的框架元数据优先
+        string? frameworkMetadata = ProjectLayout.FindFrameworkMetadataPath(cwd);
+        if (!string.IsNullOrEmpty(frameworkMetadata)) {
+            candidates.Add(frameworkMetadata);
         }
 
         string? envMetadata = Environment.GetEnvironmentVariable("YUC_METADATA");
@@ -159,27 +160,23 @@ public static class MetadataLoader {
         );
     }
 
-    public static string ResolveMetadataPath(string? explicitPath, string? workingDirectory = null)
+    public static Metadata Load(string? metadataPath, string? workingDirectory = null)
     {
-        return ResolveMetadataPath(explicitPath, workingDirectory, null);
-    }
-
-    public static Metadata Load(string? metadataPath, string? workingDirectory = null, string? projectRoot = null)
-    {
-        string path = ResolveMetadataPath(metadataPath, workingDirectory, projectRoot);
+        string cwd = workingDirectory ?? Environment.CurrentDirectory;
+        string path = ResolveMetadataPath(metadataPath, cwd);
         var meta = LoadFile(path);
-        // 项目根目录或 yuc.json 登记的应用元数据合并基础元数据，不修改框架源文件
-        if (string.IsNullOrEmpty(metadataPath) && !string.IsNullOrEmpty(projectRoot)) {
-            foreach (string extra in ProjectConfig.FindExtraMetadataFiles(projectRoot)) {
-                if (string.Equals(Path.GetFullPath(extra), Path.GetFullPath(path),
-                        StringComparison.OrdinalIgnoreCase)) {
-                    continue;
-                }
-
+        // 应用项目根目录的扩展元数据合并到框架元数据，不修改框架源文件。
+        // yuri_add_views 会显式传入框架元数据路径，因此这里不能依赖 metadataPath 是否为空。
+        string? projectRoot = ProjectLayout.FindProjectRoot(cwd);
+        if (projectRoot is not null) {
+            foreach (string extra in ProjectLayout.FindExtraMetadataFiles(projectRoot, path)) {
+                meta.ExtraFiles.Add(extra);
                 MergeInto(meta, LoadPartialFile(extra));
             }
         }
 
+        meta.Native = NativeProject.Discover(cwd, path);
+        meta.Native.Bind(meta);
         return meta;
     }
 
@@ -217,10 +214,6 @@ public static class MetadataLoader {
 
         foreach (var pair in extra.CommonProperties) {
             target.CommonProperties[pair.Key] = pair.Value;
-        }
-
-        foreach (var pair in extra.Modules) {
-            target.Modules[pair.Key] = pair.Value;
         }
 
         foreach (var component in extra.Components) {
@@ -336,70 +329,6 @@ public static class MetadataLoader {
             }
         }
 
-        if (obj["modules"] is JsonObject modules) {
-            foreach ((string moduleName, var value) in modules) {
-                if (value is not JsonObject m) {
-                    continue;
-                }
-
-                var mod = new MetadataModule {
-                    CppModule = GetString(m, "cppModule") ?? "",
-                    Namespace = GetString(m, "namespace"),
-                    Description = GetString(m, "description")
-                };
-
-                if (m["exports"] is JsonObject exports) {
-                    foreach ((string exportName, var exportValue) in exports) {
-                        if (exportValue is not JsonObject e) {
-                            continue;
-                        }
-
-                        var info = new MetadataModuleExport {
-                            Kind = GetString(e, "kind") ?? "command",
-                            Type = GetString(e, "type"),
-                            Writable = GetBool(e, "writable") ?? false,
-                            Cpp = GetString(e, "cpp"),
-                            Getter = GetString(e, "getter"),
-                            Returns = GetString(e, "returns")
-                        };
-
-                        if (e["params"] is JsonArray paramArray) {
-                            info.Params = new List<(string, string)>();
-                            foreach (var p in paramArray) {
-                                if (p is JsonObject po) {
-                                    info.Params.Add((GetString(po, "name") ?? "arg", GetString(po, "type") ?? "any"));
-                                }
-                            }
-                        }
-
-                        if (e["preview"] is JsonObject preview) {
-                            if (preview.TryGetPropertyValue("initial", out var initial)) {
-                                info.HasPreviewInitial = true;
-                                info.PreviewInitial = JsonToPrimitive(initial);
-                            }
-
-                            if (preview["actions"] is JsonArray actions) {
-                                info.PreviewActions = new List<MetadataModuleAction>();
-                                foreach (var a in actions) {
-                                    if (a is JsonObject ao) {
-                                        info.PreviewActions.Add(new MetadataModuleAction {
-                                            Type = GetString(ao, "type") ?? "",
-                                            Name = GetString(ao, "name") ?? "",
-                                            Value = JsonToPrimitive(ao["value"])
-                                        });
-                                    }
-                                }
-                            }
-                        }
-
-                        mod.Exports[exportName] = info;
-                    }
-                }
-
-                meta.Modules[moduleName] = mod;
-            }
-        }
-
         return meta;
     }
 
@@ -412,37 +341,6 @@ public static class MetadataLoader {
             Setter = GetString(p, "setter"),
             Optional = GetBool(p, "optional") ?? false
         };
-    }
-
-    private static object? JsonToPrimitive(JsonNode? node)
-    {
-        if (node is null) {
-            return null;
-        }
-
-        if (node is JsonValue value) {
-            if (value.TryGetValue<string>(out string? s)) {
-                return s;
-            }
-
-            if (value.TryGetValue<bool>(out bool b)) {
-                return b;
-            }
-
-            if (value.TryGetValue<double>(out double d)) {
-                return d;
-            }
-
-            if (value.TryGetValue<long>(out long l)) {
-                return (double)l;
-            }
-
-            if (value.TryGetValue<int>(out int i)) {
-                return (double)i;
-            }
-        }
-
-        return node.ToJsonString();
     }
 
     private static List<string> ParseStringList(JsonNode? node)

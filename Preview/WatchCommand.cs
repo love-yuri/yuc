@@ -121,7 +121,7 @@ public static class WatchCommand {
         string cwd = Environment.CurrentDirectory;
         string root = Cli.ResolveRoot(args);
         var files = Cli.ResolveFiles(args);
-        var meta = Cli.LoadMetadataFor(args, cwd);
+        string metadataPath = Cli.ResolveMetadataPathFor(args, cwd);
         bool preview = args.Flags.Contains("preview");
         string host = args.Options.TryGetValue("host", out string? hostValue) && !string.IsNullOrEmpty(hostValue)
             ? hostValue
@@ -139,7 +139,7 @@ public static class WatchCommand {
 
         string? outDir = args.Options.TryGetValue("out", out string? outValue) && !string.IsNullOrEmpty(outValue)
             ? Path.GetFullPath(outValue, cwd)
-            : null;
+            : preview ? null : Path.Combine(ProjectLayout.FindProjectRoot(cwd) ?? cwd, "generated", "cppm");
 
         bool shorthand = args.Flags.Contains("shorthand");
 
@@ -161,6 +161,7 @@ public static class WatchCommand {
         string StateOf(string file)
         {
             try {
+                if (Directory.Exists(file)) return Directory.GetLastWriteTimeUtc(file).Ticks.ToString();
                 var info = new FileInfo(file);
                 if (!info.Exists) {
                     return "<missing>";
@@ -185,6 +186,12 @@ public static class WatchCommand {
         bool Cycle()
         {
             buildNumber++;
+            var meta = Cli.LoadMetadataFor(args, cwd);
+            var native = meta.Native!;
+            native.Generate(native.TypeDirectory);
+            foreach (string path in native.Inputs.Concat(native.SourceDirectories).Concat(meta.ExtraFiles).Append(metadataPath)) {
+                watched[path] = StateOf(path);
+            }
             var result = Cli.CompileAll(files, root, meta, buildNumber, shorthand, stderr);
             var errors = result.Compiler.Diagnostics.Where(d => d.Severity == "error").ToList();
             Cli.PrintDiagnostics(result.Compiler.Diagnostics, stderr);
@@ -250,10 +257,11 @@ public static class WatchCommand {
             lastBlockJson = currentBlockJson;
             if (outDir is not null) {
                 var currentMeta = result.Compiler.GetMetadata();
+                var cache = new CodeGen.ViewCache(outDir, files, result.Ir.Blocks.Values, currentMeta, metadataPath, shorthand, false);
                 foreach (var block in result.Ir.Blocks.Values) {
-                    string output = Cli.OutputFor(outDir, block.Id);
-                    Cli.WriteIfChanged(output, CppGenerator.GenerateModule(block, currentMeta));
+                    cache.Generate(block, currentMeta, Cli.OutputFor(outDir, block.Id));
                 }
+                cache.Save();
             }
 
             if (client is not null) {

@@ -45,6 +45,33 @@ public static class IrJson {
         }
 
         obj["blocks"] = blocks;
+        // 预览进程可能只知道框架的安装路径，随首帧发送合并后的应用动作与初值。
+        if (ir.PreviewModules.Count > 0) {
+            var modules = new JsonObject();
+            foreach ((string moduleName, var module) in ir.PreviewModules) {
+                var exports = new JsonObject();
+                foreach ((string name, var info) in module.Exports) {
+                    if (!info.HasPreviewInitial && info.PreviewActions is null) continue;
+                    var preview = new JsonObject();
+                    if (info.HasPreviewInitial) {
+                        preview["initial"] = ValueNode(info.PreviewInitial);
+                    }
+
+                    if (info.PreviewActions is not null) {
+                        preview["actions"] = new JsonArray(info.PreviewActions.Select(action => (JsonNode)new JsonObject {
+                            ["type"] = action.Type, ["name"] = action.Name, ["value"] = ValueNode(action.Value)
+                        }).ToArray());
+                    }
+
+                    exports[name] = new JsonObject { ["type"] = info.Type, ["preview"] = preview };
+                }
+
+                if (exports.Count == 0) continue;
+                modules[moduleName] = new JsonObject { ["exports"] = exports };
+            }
+
+            obj["previewMetadata"] = new JsonObject { ["modules"] = modules };
+        }
         return obj;
     }
 

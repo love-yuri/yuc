@@ -182,6 +182,7 @@ public sealed class TemplateExpr : Expr {
 }
 
 public sealed class CallInfo {
+    internal string? CppName;
     public string? EmitName;
     public string Kind = ""; // localFunction | emit | command | method
     public string? Module;
@@ -451,11 +452,13 @@ public sealed class IrStyleRule {
 }
 
 public sealed class IrBlock {
+    internal string NativeBindings = "";
     public string ClassName = "";
     public List<EmitDecl> Emits = new();
     public List<FunctionDecl> Functions = new();
     public string Id = "";
     public List<string> Imports = new();
+    public List<string> TextFiles = new();
     public string ModuleName = "";
     public string Name = "";
     public string Namespace = "";
@@ -471,5 +474,6 @@ public sealed class UIIR {
     public Dictionary<string, IrBlock> Blocks = new();
     public int Build;
     public int FormatVersion = 1;
+    public Dictionary<string, MetadataModule> PreviewModules = new();
     public string Root = "";
 }

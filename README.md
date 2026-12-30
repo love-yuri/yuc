@@ -1,0 +1,73 @@
+# yuc —— Yuri UI 的 Vue 单文件组件编译器
+
+`yuc` 把 `.vue` 单文件组件（`<template>`、`<script setup lang="ts">`、`<style scoped>`）
+校验并编译成原生 C++23 Modules，由 `pixel-journey` 的 UI 框架直接编译运行。运行时不包含
+JavaScript 引擎、虚拟 DOM 或 IR 解释器；样式静态部分在编译期解析为原生 `yuri.ui.style::Style`
+构造调用。
+
+编译器源码在本仓库，框架与元数据在 `pixel-journey`（通过应用的 `CMakeLists.txt` 与依赖目录自动定位，或用 `--metadata` 指定）。
+编译器的唯一发布形态是 Native AOT 可执行文件，应用构建不依赖 .NET / Node / TypeScript。
+
+## 构建与发布
+
+```bash
+dotnet build Yuc.csproj -c Release
+dotnet run --project tests/Yuc.Tests.csproj -c Release
+```
+
+运行编译器测试需要指定框架仓库（测试使用内置 fixture，不依赖框架的 `examples/`）：
+
+```bash
+PIXEL_JOURNEY_ROOT=/path/to/pixel-journey dotnet run --project tests/Yuc.Tests.csproj -c Release
+```
+
+发布 Native AOT 可执行文件：
+
+```bash
+dotnet publish Yuc.csproj -c Release -r win-x64 -o publish
+# Windows 也可直接运行 publish-aot.bat
+```
+
+Linux 使用对应 RID 发布。发布目录中的 `yuc` / `yuc.exe` 可单独使用；预览器
+`yuri-ui-preview` 从框架仓库构建后放在 `yuc` 同目录或在 PATH 中即可配合调试命令使用。
+
+## 命令
+
+```text
+yuc check <file.vue...> [--root dir] [--metadata file] [--shorthand]
+yuc types [--out <dir>] [--metadata file] [--check]
+yuc build <file.vue...> --out <dir> [--root dir] [--single] [--depfile file]
+yuc ir <file.vue...> [--out file.json] [--root dir]
+yuc plan <file.vue...> --out <dir> [--root dir]
+yuc watch <file.vue...> [--preview] [--out dir] [--root dir] [--port n]
+```
+
+- `check`：解析并校验模板、脚本、样式、导入组件与 `<preview>` 数据，带 `文件:行:列` 与错误码。
+- `build`：生成 C++23 模块与 `manifest.json`；内容未变化时保持文件时间戳。
+- `ir`：输出经过校验的版本化 UI IR JSON。
+- `plan`：输出 CMake 需要的模块依赖图。
+- `watch`：监听源文件变化并增量重建；`--preview` 通过 TCP 连接/启动交互预览器。
+
+## 生成与校验类型
+
+在应用根目录运行 `yuc types`，只扫描应用与框架 `src/` 下的手写 C++ 模块。
+`yuc types --check` 在应用中只读校验这些声明。Vue 组件、事件、样式和 SDK 使用框架的元数据。
+C++ 接口无需在 `metadata/yuri-ui.json` 中登记。
+
+| C++ 模块声明 | Vue 导入路径 | 项目根目录下的声明文件 |
+|---|---|---|
+| `export module test_export;` | `@app/test_export` | `generated/types/app-test_export.d.ts` |
+| `export module demo.support;` | `@app/demo.support` | `generated/types/app-demo.support.d.ts` |
+| `export module yuri.platform;`（框架） | `@yuri/platform` | `generated/types/yuri-platform.d.ts` |
+
+`yuc build src/app.vue --root src` 与 `yuri_add_views` 默认将 Vue 编译结果写入 `generated/cppm/`，
+同时生成 `generated/types/`。`generated/` 不参与接口扫描。C++ 导出按模块合并分区，
+保留函数名称、重载和默认参数，公开的 `class` 和 `struct` 均生成 TypeScript 类声明。
+例如 `export void test() {}` 可在 Vue 中以 `import { test } from '@app/test_export'` 导入。
+预览器不会直接执行原生代码。复制文本的函数可以用块注释 `@preview copyText` 指定模拟行为。
+
+扫描器读取源码中的显式声明，不展开预处理宏。无法映射的类型显示为 `unknown`。
+编辑器中的类声明用于提示，Vue 脚本调用仍受支持的脚本语法和参数类型限制。
+`yuc` 在 `.cache/yuc/` 记录源文件时间戳、长度和导出信息，按模块更新声明。
+组件、文本资源、依赖、导入的 C++ 签名或编译选项变化时重新生成相关视图。
+相同内容保留时间戳，未修改过的过期声明会自动清理。`generated/` 和 `.cache/` 均无需提交。

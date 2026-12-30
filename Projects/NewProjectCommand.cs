@@ -216,20 +216,11 @@ public static class NewProjectCommand {
                 Directory.Move(stage, frameworkPath);
 
                 // 3. 生成项目文件
-                var config = new ProjectConfig {
-                    ProjectRoot = projectRoot,
-                    Name = name,
-                    Entry = "src/app.vue",
-                    LibsDir = frameworkRel,
-                    FrameworkRepo = useWorkingTree ? localRepoPath! : repoUrl,
-                    FrameworkRef = requestedRef ?? "",
-                    FrameworkCommit = commit
-                };
+                WriteProjectFiles(projectRoot, name, frameworkRel);
 
-                WriteProjectFiles(projectRoot, config, name, frameworkRel);
-
-                // 框架自带的 types/yuri-ui.d.ts 与 web-types.json 已随依赖目录克隆，
-                // 项目只需通过 tsconfig 和 package.json 引用它们。
+                // 框架自带 Vue 声明，C++ 导出在首次打开项目时也应能直接补全。
+                var native = NativeProject.Discover(projectRoot);
+                native.Generate(native.TypeDirectory);
                 stdout.WriteLine($"已创建项目：{projectRoot}");
                 stdout.WriteLine($"框架版本：{frameworkVersion}");
                 stdout.WriteLine($"依赖目录：{frameworkRel}");
@@ -334,7 +325,7 @@ public static class NewProjectCommand {
         return null;
     }
 
-    private static void WriteProjectFiles(string projectRoot, ProjectConfig config, string name, string frameworkRel)
+    private static void WriteProjectFiles(string projectRoot, string name, string frameworkRel)
     {
         void Write(string relative, string content)
         {
@@ -366,6 +357,11 @@ public static class NewProjectCommand {
             "add_subdirectory(\"${YURI_SOURCE_DIR}\" yuri-ui EXCLUDE_FROM_ALL)\n" +
             "\n" +
             $"add_executable({name} src/main.cpp)\n" +
+            "file(GLOB_RECURSE app_modules CONFIGURE_DEPENDS src/*.cppm)\n" +
+            "list(FILTER app_modules EXCLUDE REGEX \"/generated/\")\n" +
+            "if(app_modules)\n" +
+            $"  target_sources({name} PRIVATE FILE_SET app_modules TYPE CXX_MODULES BASE_DIRS src FILES ${{app_modules}})\n" +
+            "endif()\n" +
             $"target_link_libraries({name} PRIVATE yuri_lib)\n" +
             "\n" +
             $"yuri_add_views({name}\n" +
@@ -375,10 +371,9 @@ public static class NewProjectCommand {
             ")\n"
         );
 
-        Write(".gitignore", "build/\nbuild-*/\n*.user\n.vs/\n.idea/\n.cache/\nsrc/generated/\ngenerated/\n");
+        Write(".gitignore", "build/\nbuild-*/\n*.user\n.vs/\n.idea/\n.cache/\ngenerated/\n");
         Write("tsconfig.json", TypesTsconfigSupport.DefaultTsconfig(false, frameworkRel));
         Write("package.json", BuildProjectPackageJson(name, frameworkRel));
-        Write("yuc.json", BuildYucJson(config));
         Write("src/main.cpp",
             "import yuri.ui;\n" +
             "import yuri.application;\n" +
@@ -452,27 +447,6 @@ public static class NewProjectCommand {
         };
 
         return IrJson.ToPretty(obj);
-    }
-
-    private static string BuildYucJson(ProjectConfig config)
-    {
-        var root = new JsonObject {
-            ["formatVersion"] = 1,
-            ["name"] = config.Name,
-            ["entry"] = config.Entry,
-            ["libsDir"] = config.LibsDir,
-            ["framework"] = new JsonObject {
-                ["repo"] = config.FrameworkRepo ?? DefaultRepo,
-                ["ref"] = config.FrameworkRef ?? "",
-                ["commit"] = config.FrameworkCommit ?? ""
-            }
-        };
-
-        if (config.ExtraMetadata.Count > 0) {
-            root["metadata"] = config.ExtraMetadata[0];
-        }
-
-        return IrJson.ToPretty(root);
     }
 
     private static string EscapeCppString(string value)
