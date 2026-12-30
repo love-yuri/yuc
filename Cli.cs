@@ -79,7 +79,7 @@ public static class Cli {
                  yuc ir <file.vue...> [--out file.json] [--root dir]
                  yuc plan <file.vue...> [--out <dir>] [--root dir]
                  yuc watch <file.vue...> [--preview] [--out dir] [--root dir] [--port n]
-                 yuc create <name> [--output dir] [--libs-dir dir] [--repo url-or-path] [--ref tag-or-commit]
+                 yuc create <name> [--output dir] [--libs-dir dir] [--repo url-or-path] [--ref tag-or-commit] [--copy]
 
                说明：
                  check       校验单文件组件、导入组件与样式，失败时返回非零状态；--shorthand 仅启用 void 函数声明写法
@@ -88,7 +88,7 @@ public static class Cli {
                  ir          输出经过校验的共享 UI IR（JSON），供预览器读取
                  plan        以 JSON 输出生成文件与依赖，供 CMake 配置阶段使用
                  watch       监听源文件变化并增量重建；--preview 时连接或启动 yuri-ui-preview
-                 create      从框架仓库或本地工作目录创建可构建的新项目（本地 --repo 目录直接复制工作区）
+                 create      从框架仓库或本地工作目录创建可构建的新项目（本地 --repo 目录默认创建目录链接，--copy 显式复制工作区）
                """;
     }
 

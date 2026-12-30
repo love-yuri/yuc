@@ -599,6 +599,29 @@ public static class Program
                     Require(!File.Exists(Path.Combine(project, "yuc.json")), "不应生成 yuc.json");
                     Require(File.Exists(Path.Combine(project, "third_party", "yuri-ui", "metadata", "yuri-ui.json")), "缺少框架源码克隆");
                     Require(File.Exists(Path.Combine(project, "third_party", "yuri-ui", "uncommitted-marker.txt")), "本地工作区未提交修改未被复制");
+                    Require(
+                        (File.GetAttributes(Path.Combine(project, "third_party", "yuri-ui")) & FileAttributes.ReparsePoint) != 0,
+                        "本地框架默认应创建目录链接而不是复制");
+                    // 链接与本地框架工作区同步
+                    var linkedMarker = Path.Combine(project, "third_party", "yuri-ui", "uncommitted-marker.txt");
+                    File.WriteAllText(Path.Combine(fixture, "uncommitted-marker.txt"), "updated", new UTF8Encoding(false));
+                    Require(File.ReadAllText(linkedMarker) == "updated", "目录链接应反映本地框架修改");
+
+                    // --copy 显式复制工作区
+                    var copyProject = Path.Combine(dir, "copied project");
+                    var copyRun = await Run(["create", "copied", "--output", copyProject, "--repo", fixture, "--copy"], dir);
+                    Require(copyRun.Code == 0, copyRun.Stdout + copyRun.Stderr);
+                    Require(
+                        (File.GetAttributes(Path.Combine(copyProject, "libs", "yuri-ui")) & FileAttributes.ReparsePoint) == 0,
+                        "--copy 应复制目录而不是创建链接");
+                    Require(
+                        File.ReadAllText(Path.Combine(copyProject, "libs", "yuri-ui", "uncommitted-marker.txt")) == "updated",
+                        "复制应包含创建时的本地工作区内容");
+                    File.WriteAllText(Path.Combine(fixture, "uncommitted-marker.txt"), "working tree", new UTF8Encoding(false));
+                    Require(
+                        File.ReadAllText(Path.Combine(copyProject, "libs", "yuri-ui", "uncommitted-marker.txt")) == "updated",
+                        "复制后的依赖不应随后续工作区修改变化");
+                    File.WriteAllText(Path.Combine(fixture, "uncommitted-marker.txt"), "updated", new UTF8Encoding(false));
                     // 在项目内 check / types 能从 CMakeLists.txt 与依赖目录自动发现元数据，不依赖环境变量
                     var previousMetadataEnv = Environment.GetEnvironmentVariable("YUC_METADATA");
                     Environment.SetEnvironmentVariable("YUC_METADATA", null);

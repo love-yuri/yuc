@@ -22,7 +22,7 @@ public static class NewProjectCommand {
             if (legacyNewCommand) {
                 if (args.Positional.Count < 2 || args.Positional[0] != "project") {
                     stderr.WriteLine(
-                        "用法：yuc new project <name> [--output <dir>] [--libs-dir <dir>] [--repo <url-or-path>] [--ref <tag-or-commit>]"
+                        "用法：yuc new project <name> [--output <dir>] [--libs-dir <dir>] [--repo <url-or-path>] [--ref <tag-or-commit>] [--copy]"
                     );
 
                     return 1;
@@ -38,7 +38,7 @@ public static class NewProjectCommand {
             } else {
                 if (args.Positional.Count < 1) {
                     stderr.WriteLine(
-                        "用法：yuc create <name> [--output <dir>] [--libs-dir <dir>] [--repo <url-or-path>] [--ref <tag-or-commit>]"
+                        "用法：yuc create <name> [--output <dir>] [--libs-dir <dir>] [--repo <url-or-path>] [--ref <tag-or-commit>] [--copy]"
                     );
 
                     return 1;
@@ -115,8 +115,10 @@ public static class NewProjectCommand {
             args.Options.TryGetValue("ref", out string? explicitRef);
             bool hasExplicitRef = !string.IsNullOrWhiteSpace(explicitRef);
             string? requestedRef = hasExplicitRef ? explicitRef!.Trim() : ResolveCompanionRef();
-            // 指定本地框架目录且未显式指定 ref 时直接复制工作区，包含未提交修改
+            // 指定本地框架目录且未显式指定 ref 时默认创建目录链接，显式 --copy 才复制工作区。
             bool useWorkingTree = localRepoPath is not null && !hasExplicitRef;
+            bool copyWorkingTree = useWorkingTree && IsCopyRequested(args);
+            bool linkWorkingTree = useWorkingTree && !copyWorkingTree;
 
             bool projectRootExisted = Directory.Exists(projectRoot);
             string? parentDirectory =
@@ -128,18 +130,37 @@ public static class NewProjectCommand {
             }
 
             Directory.CreateDirectory(parentDirectory);
-            string stage = Path.Combine(
-                parentDirectory,
-                $".{Path.GetFileName(projectRoot)}.yuc-tmp-{Guid.NewGuid():N}"
-            );
+            string? stage = linkWorkingTree
+                ? null
+                : Path.Combine(
+                    parentDirectory,
+                    $".{Path.GetFileName(projectRoot)}.yuc-tmp-{Guid.NewGuid():N}"
+                );
 
             try {
                 string commit;
                 string frameworkVersion;
-                if (useWorkingTree) {
-                    // 1. 直接复制本地框架工作区，便于测试未提交的修改
+                string validationRoot;
+                if (linkWorkingTree) {
+                    // 1. 直接链接本地框架工作区，保留未提交修改和图审同步能力
+                    validationRoot = localRepoPath!;
+                    var commitResult = RunGit(["rev-parse", "HEAD"], localRepoPath!);
+                    commit = commitResult.Code == 0 && !string.IsNullOrWhiteSpace(commitResult.Stdout)
+                        ? commitResult.Stdout.Trim()
+                        : "working-tree";
+                    var describeResult = RunGit(["describe", "--tags", "--always"], localRepoPath!);
+                    frameworkVersion =
+                        describeResult.Code == 0 && !string.IsNullOrWhiteSpace(describeResult.Stdout)
+                            ? describeResult.Stdout.Trim()
+                            : commit.Length > 7 ? commit.Substring(0, 7) : commit;
+                    if (commit == "working-tree") {
+                        frameworkVersion = "working-tree";
+                    }
+                } else if (copyWorkingTree) {
+                    // 1. 显式 --copy 时复制本地框架工作区到暂存目录
+                    validationRoot = stage!;
                     try {
-                        CopyWorkingTree(localRepoPath!, stage);
+                        CopyWorkingTree(localRepoPath!, stage!);
                     } catch (Exception ex) {
                         return FailClone(stderr, localRepoPath!, ex.Message);
                     }
@@ -158,26 +179,27 @@ public static class NewProjectCommand {
                     }
                 } else {
                     // 1. 克隆到临时目录并检查版本
+                    validationRoot = stage!;
                     var cloneResult =
-                        RunGit(["clone", "--quiet", "--", localRepoPath ?? repoUrl, stage], parentDirectory);
+                        RunGit(["clone", "--quiet", "--", localRepoPath ?? repoUrl, stage!], parentDirectory);
                     if (cloneResult.Code != 0) {
                         return FailClone(stderr, $"{repoUrl}", cloneResult.Stderr);
                     }
 
                     if (!string.IsNullOrEmpty(requestedRef)) {
-                        var checkoutResult = RunGit(["checkout", "--quiet", requestedRef], stage);
+                        var checkoutResult = RunGit(["checkout", "--quiet", requestedRef], stage!);
                         if (checkoutResult.Code != 0) {
                             return FailClone(stderr, $"{repoUrl} @ {requestedRef}", checkoutResult.Stderr);
                         }
                     }
 
-                    var commitResult = RunGit(["rev-parse", "HEAD"], stage);
+                    var commitResult = RunGit(["rev-parse", "HEAD"], stage!);
                     if (commitResult.Code != 0) {
                         return FailClone(stderr, repoUrl, commitResult.Stderr);
                     }
 
                     commit = commitResult.Stdout.Trim();
-                    var describeResult = RunGit(["describe", "--tags", "--always"], stage);
+                    var describeResult = RunGit(["describe", "--tags", "--always"], stage!);
                     frameworkVersion =
                         describeResult.Code == 0 && !string.IsNullOrWhiteSpace(describeResult.Stdout)
                             ? describeResult.Stdout.Trim()
@@ -193,14 +215,14 @@ public static class NewProjectCommand {
                              "types/yuri-ui.d.ts",
                              "web-types.json"
                          }) {
-                    if (!File.Exists(Path.Combine(stage, required))) {
+                    if (!File.Exists(Path.Combine(validationRoot, required))) {
                         return FailClone(stderr, repoUrl, $"框架仓库缺少必需文件 {required}");
                     }
                 }
 
                 Metadata metadata;
                 try {
-                    metadata = MetadataLoader.LoadFile(Path.Combine(stage, "metadata", "yuri-ui.json"));
+                    metadata = MetadataLoader.LoadFile(Path.Combine(validationRoot, "metadata", "yuri-ui.json"));
                 } catch (Exception ex) {
                     return FailClone(stderr, repoUrl, $"元数据检查失败：{ex.Message}");
                 }
@@ -213,7 +235,15 @@ public static class NewProjectCommand {
                 Directory.CreateDirectory(projectRoot);
                 string frameworkParent = Path.GetDirectoryName(frameworkPath)!;
                 Directory.CreateDirectory(frameworkParent);
-                Directory.Move(stage, frameworkPath);
+                if (linkWorkingTree) {
+                    try {
+                        CreateDirectoryLink(frameworkPath, localRepoPath!);
+                    } catch (Exception ex) {
+                        return FailClone(stderr, localRepoPath!, $"创建目录链接失败：{ex.Message}");
+                    }
+                } else {
+                    Directory.Move(stage!, frameworkPath);
+                }
 
                 // 3. 生成项目文件
                 WriteProjectFiles(projectRoot, name, frameworkRel);
@@ -223,7 +253,10 @@ public static class NewProjectCommand {
                 native.Generate(native.TypeDirectory);
                 stdout.WriteLine($"已创建项目：{projectRoot}");
                 stdout.WriteLine($"框架版本：{frameworkVersion}");
-                stdout.WriteLine($"依赖目录：{frameworkRel}");
+                stdout.WriteLine(
+                    linkWorkingTree
+                        ? $"依赖目录：{frameworkRel}（链接 -> {localRepoPath}）"
+                        : $"依赖目录：{frameworkRel}");
                 stdout.WriteLine("构建命令：");
                 stdout.WriteLine("  cmake -S . -B build -G Ninja");
                 stdout.WriteLine($"  cmake --build build --target {name}");
@@ -236,7 +269,7 @@ public static class NewProjectCommand {
                 stderr.WriteLine("恢复建议：检查目标目录、框架目录和 Git 环境后重试；已有文件不会被覆盖");
                 return 1;
             } finally {
-                if (Directory.Exists(stage)) {
+                if (stage is not null && Directory.Exists(stage)) {
                     try {
                         Directory.Delete(stage, true);
                     } catch {
@@ -264,6 +297,46 @@ public static class NewProjectCommand {
         return SkippedDirectories.Contains(name) ||
                name.StartsWith("build", StringComparison.OrdinalIgnoreCase) ||
                name.Contains("-build-", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /** 是否显式要求复制本地框架工作区（--copy 或 --copy=true）。 */
+    private static bool IsCopyRequested(ParsedArgs args)
+    {
+        if (args.Flags.Contains("copy")) {
+            return true;
+        }
+
+        return args.Options.TryGetValue("copy", out string? value) &&
+               !value.Equals("false", StringComparison.OrdinalIgnoreCase) &&
+               value != "0";
+    }
+
+    /** 创建目录链接：Windows 使用无需管理员权限的目录联接，其他平台使用符号链接。 */
+    private static void CreateDirectoryLink(string linkPath, string targetPath)
+    {
+        if (!OperatingSystem.IsWindows()) {
+            Directory.CreateSymbolicLink(linkPath, targetPath);
+            return;
+        }
+
+        var startInfo = new ProcessStartInfo {
+            FileName = Environment.GetEnvironmentVariable("COMSPEC") ?? "cmd.exe",
+            Arguments =
+                $"/d /c mklink /J \"{linkPath.Replace('"', ' ')}\" \"{targetPath.Replace('"', ' ')}\"",
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+        using var process = Process.Start(startInfo) ??
+                            throw new IOException("无法启动 cmd.exe 创建目录链接");
+        string stdout = process.StandardOutput.ReadToEnd();
+        string stderr = process.StandardError.ReadToEnd();
+        process.WaitForExit();
+        if (process.ExitCode != 0 || !Directory.Exists(linkPath)) {
+            throw new IOException(
+                string.IsNullOrWhiteSpace(stderr) ? stdout.Trim() : stderr.Trim());
+        }
     }
 
     /** 复制本地框架工作区到暂存目录，跳过版本库、构建目录与 IDE/缓存目录。 */

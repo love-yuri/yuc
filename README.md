@@ -40,6 +40,7 @@ yuc build <file.vue...> --out <dir> [--root dir] [--single] [--depfile file]
 yuc ir <file.vue...> [--out file.json] [--root dir]
 yuc plan <file.vue...> --out <dir> [--root dir]
 yuc watch <file.vue...> [--preview] [--out dir] [--root dir] [--port n]
+yuc create <name> [--output dir] [--libs-dir dir] [--repo url-or-path] [--ref tag-or-commit] [--copy]
 ```
 
 - `check`：解析并校验模板、脚本、样式、导入组件与 `<preview>` 数据，带 `文件:行:列` 与错误码。
@@ -47,6 +48,9 @@ yuc watch <file.vue...> [--preview] [--out dir] [--root dir] [--port n]
 - `ir`：输出经过校验的版本化 UI IR JSON。
 - `plan`：输出 CMake 需要的模块依赖图。
 - `watch`：监听源文件变化并增量重建；`--preview` 通过 TCP 连接/启动交互预览器。
+- `create`：新建项目。`--repo` / `--framework-dir` 指向本地框架目录且未传 `--ref` 时，
+  默认创建**目录链接**（Windows 为目录联接，其它平台为符号链接），修改框架源码无需重新同步；
+  显式传 `--copy` 才复制工作区快照。传 `--ref` 时按 Git 检出指定版本。
 
 ## 生成与校验类型
 
