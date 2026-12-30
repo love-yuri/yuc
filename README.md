@@ -54,6 +54,10 @@ yuc create <name> [--output dir] [--libs-dir dir] [--repo url-or-path] [--ref ta
 
 ## 生成与校验类型
 
+在框架根目录运行 `yuc types`，将 `types/yuri-ui.d.ts`、`types/raw.d.ts` 和 `web-types.json`
+随框架提交。运行 `yuc types --check` 可只读校验这三个文件，缺失或过期时返回非零退出码。
+框架的 `generated/types/` 是本地缓存，不参与校验。
+
 在应用根目录运行 `yuc types`，只扫描应用与框架 `src/` 下的手写 C++ 模块。
 `yuc types --check` 在应用中只读校验这些声明。Vue 组件、事件、样式和 SDK 使用框架的元数据。
 C++ 接口无需在 `metadata/yuri-ui.json` 中登记。
@@ -75,3 +79,6 @@ C++ 接口无需在 `metadata/yuri-ui.json` 中登记。
 `yuc` 在 `.cache/yuc/` 记录源文件时间戳、长度和导出信息，按模块更新声明。
 组件、文本资源、依赖、导入的 C++ 签名或编译选项变化时重新生成相关视图。
 相同内容保留时间戳，未修改过的过期声明会自动清理。`generated/` 和 `.cache/` 均无需提交。
+
+`sdk.exports` 的 `signature` 填写同名 TypeScript 函数签名，省略 `export declare` 前缀。
+可选的 `overloads` 数组按顺序列出额外签名，`description` 用于编辑器文档提示。

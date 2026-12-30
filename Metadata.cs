@@ -60,6 +60,7 @@ public sealed class MetadataSdkExport {
     public string? Description;
     public string Kind = "";
     public string Signature = "";
+    public List<string> Overloads = new();
 }
 
 public sealed class MetadataMarkup {
@@ -245,6 +246,7 @@ public static class MetadataLoader {
                     meta.SdkExports[name] = new MetadataSdkExport {
                         Kind = GetString(info, "kind") ?? "",
                         Signature = GetString(info, "signature") ?? "",
+                        Overloads = ParseStringList(info["overloads"]),
                         Description = GetString(info, "description")
                     };
                 }

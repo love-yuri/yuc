@@ -216,7 +216,7 @@ public static class Program
                 }
                 finally { Cleanup(dir); }
             });
-            await Test("types 生成自包含 SDK、组件、业务模块和 Web Types", async () =>
+            await Test("types 生成自包含 SDK、组件和 Web Types", async () =>
             {
                 var dir = TempDir();
                 try
@@ -225,24 +225,82 @@ public static class Program
                     var r = await Run(["types", "--out", outDir], dir);
                     Require(r.Code == 0, r.Stderr);
                     var sdk = File.ReadAllText(Path.Combine(outDir, "yuri-ui.d.ts"));
+                    Require(File.ReadAllText(Path.Combine(outDir, "raw.d.ts")).Contains("declare module '*?raw'"), "缺少 ?raw 文本模块声明");
                     Require(sdk.Contains("export interface Ref<T>"), sdk);
                     Require(sdk.Contains("export interface ReadonlyRef<T>"), sdk);
-                    Require(sdk.Contains("export declare function ref<T>"), sdk);
-                    Require(sdk.Contains("toRefs"), sdk);
+                    Require(sdk.Contains("export declare function ref<T>(value: T): Ref<T>;"), sdk);
+                    Require(sdk.Contains("export declare function ref<T>(): Ref<T | undefined>;"), sdk);
+                    Require(sdk.Contains("toRefs<T extends object>") && sdk.Contains("ReadonlyRef<T[K]>"), sdk);
                     Require(!sdk.Contains("from 'vue'") && !sdk.Contains("from \"vue\""), sdk);
                     Require(sdk.Contains("declare module 'vue'"), sdk);
                     Require(sdk.Contains("GlobalComponents"), sdk);
                     Require(sdk.Contains("VBox: DefineComponent"), sdk);
                     Require(sdk.Contains("export interface VBoxProps"), sdk);
                     Require(sdk.Contains("export declare const VBox"), sdk);
+                    Require(sdk.Contains("$emit: Emit") && sdk.Contains("\"onClick\"?: () => void;") &&
+                        sdk.Contains("(event: \"click\"): void;") && sdk.Contains("模板事件 @click"), sdk);
+                    Require(sdk.Contains("Button: DefineComponent<ButtonProps, ButtonEmits>") &&
+                        sdk.Contains("button: DefineComponent<ButtonProps, ButtonEmits>"), sdk);
                     Require(sdk.Contains("h1: DefineComponent<H1Props>"), sdk);
                     Require(!File.Exists(Path.Combine(outDir, "components.d.ts")), "组件类型应合并在 yuri-ui.d.ts 中");
                     Require(!File.Exists(Path.Combine(outDir, "app-player.d.ts")), "UI 库类型目录不应包含业务模块声明");
                     var webTypes = JsonNode.Parse(File.ReadAllText(Path.Combine(dir, "web-types.json")))!;
                     var tags = webTypes["contributions"]!["html"]!["tags"]!.AsArray();
-                    Require(tags.Any(t => t?["name"]?.GetValue<string>() == "Button"), "缺少 Button web-types");
+                    foreach (var (tag, name, type) in new[] {
+                        ("Button", "click", "() => void"), ("button", "click", "() => void"),
+                        ("Slider", "changed", "(arg0: number) => void") })
+                    {
+                        var node = tags.Single(t => t?["name"]?.GetValue<string>() == tag)!;
+                        var attr = node["attributes"]!.AsArray().Single(a => a!["name"]!.GetValue<string>() == "@" + name)!;
+                        Require(attr["value"]!["kind"]!.GetValue<string>() == "expression" &&
+                            attr["value"]!["type"]!.GetValue<string>() == type, attr.ToJsonString());
+                        var ev = node["js"]!["events"]!.AsArray().Single(e => e!["name"]!.GetValue<string>() == name)!;
+                        Require(ev["type"]!.GetValue<string>() == type, ev.ToJsonString());
+                    }
                     // 无 @app/player 的项目不应生成 app-player.d.ts
                     Require(File.Exists(Path.Combine(outDir, "yuri-ui.d.ts")), "缺少 yuri-ui.d.ts");
+                }
+                finally { Cleanup(dir); }
+            });
+            await Test("types 从元数据读取 SDK 签名和重载，--check 只读校验框架声明", async () =>
+            {
+                var dir = TempDir();
+                try
+                {
+                    WriteFile(dir, "cmake/yuri-ui-views.cmake", "");
+                    WriteFile(dir, "metadata/yuri-ui.json", """
+                        {
+                          "sdk": { "exports": {
+                            "sample": {
+                              "signature": "function sample(value: string): number;",
+                              "overloads": ["function sample(): undefined"]
+                            }
+                          } }
+                        }
+                        """);
+                    WriteFile(dir, "src/demo.cppm", "export module yuri.demo; export void sample();");
+                    var missing = await Run(["types", "--check"], dir);
+                    Require(missing.Code == 1 && !Directory.Exists(Path.Combine(dir, "types")) &&
+                        !File.Exists(Path.Combine(dir, "tsconfig.json")), "--check 不应创建文件或目录");
+                    var run = await Run(["types"], dir);
+                    Require(run.Code == 0, run.Stderr);
+                    var path = Path.Combine(dir, "types", "yuri-ui.d.ts");
+                    var sdk = File.ReadAllText(path);
+                    Require(sdk.Contains("export declare function sample(value: string): number;\n" +
+                        "export declare function sample(): undefined;"), sdk);
+                    Require(!sdk.Contains("function ref<") && !sdk.Contains("function toRefs<"), sdk);
+                    foreach (var file in new[] { path, Path.Combine(dir, "types", "raw.d.ts"),
+                        Path.Combine(dir, "generated", "types", "yuri-demo.d.ts") })
+                    {
+                        Require(File.ReadLines(file).First().Contains("自动生成，请勿手动修改"), file);
+                    }
+                    File.WriteAllText(path, sdk.ReplaceLineEndings("\r\n"));
+                    var ok = await Run(["types", "--check"], dir);
+                    Require(ok.Code == 0, ok.Stderr);
+                    File.WriteAllText(path, "stale");
+                    var stale = await Run(["types", "--check"], dir);
+                    Require(stale.Code == 1 && stale.Stderr.Contains("yuri-ui.d.ts") &&
+                        File.ReadAllText(path) == "stale", "--check 应指出过期文件并保留其内容");
                 }
                 finally { Cleanup(dir); }
             });

@@ -554,6 +554,13 @@ public static class TypesTsconfigSupport {
                          "@app/*": ["./generated/types/app-*", "../../generated/types/app-*"]
                        }
                      },
+                     "vueCompilerOptions": {
+                       "lib": "yuri-ui/vue",
+                       "target": 3.5,
+                       "globalTypesPath": "./.cache/vue-global-types.d.ts",
+                       "checkUnknownProps": true,
+                       "checkUnknownEvents": true
+                     },
                      "include": [
                        "types/**/*.d.ts",
                        "generated/types/**/*.d.ts",
@@ -575,6 +582,9 @@ public static class TypesTsconfigSupport {
                        "@app/*": ["./generated/types/app-*"],
                        "@yuri/*": ["./generated/types/yuri-*"]
                      }
+                   },
+                   "vueCompilerOptions": {
+                     "globalTypesPath": "./.cache/vue-global-types.d.ts"
                    },
                    "include": [
                      "src/**/*.vue",

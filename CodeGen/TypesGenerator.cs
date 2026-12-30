@@ -73,9 +73,22 @@ public static class TypesGenerator {
         void Write(string name, string content) => WriteTo(Path.Combine(outDir, name), content);
 
         Write("yuri-ui.d.ts", BuildYuriUiDeclaration(meta));
+        // 通配模块声明必须位于没有顶层导出的声明文件中。
+        Write("raw.d.ts", Header + "\ndeclare module '*?raw' {\n  const source: string\n  export default source\n}\n");
         var webTypes = IrJson.ToPretty(BuildWebTypes(meta)).ReplaceLineEndings("\n");
         WriteTo(webTypesPath ?? Path.Combine(outDir, "web-types.json"), webTypes);
         return written;
+    }
+
+    private static string SignalParameters(MetadataSignal signal)
+    {
+        return string.Join(", ", signal.Args.Select((type, i) => $"arg{i}: {TsTypeForMeta(type)}"));
+    }
+
+    private static string ComponentType(MetadataComponent component)
+    {
+        string emits = component.Signals.Count > 0 ? $", {component.Tag}Emits" : "";
+        return $"DefineComponent<{component.Tag}Props{emits}>";
     }
 
     private static string BuildYuriUiDeclaration(Metadata meta)
@@ -90,28 +103,30 @@ public static class TypesGenerator {
         sb.Append("export interface ReadonlyRef<T> {\n  readonly value: T;\n}\n\n");
 
         foreach ((string name, var info) in meta.SdkExports) {
-            if (name == "ref") {
+            if (!string.IsNullOrWhiteSpace(info.Description)) {
+                sb.Append($"/** {info.Description.Replace("*/", "* /")} */\n");
+            }
+
+            if (string.IsNullOrWhiteSpace(info.Signature) && info.Overloads.Count == 0) {
+                sb.Append($"export declare const {name}: unknown;\n\n");
                 continue;
             }
 
-            if (name == "toRefs") {
-                continue;
+            foreach (string declaration in info.Overloads.Prepend(info.Signature)) {
+                string signature = declaration.Trim().TrimEnd(';');
+                if (!Regex.IsMatch(signature, $@"^function\s+{Regex.Escape(name)}\s*[(<]")) {
+                    throw new MetadataException($"sdk.exports.{name} 的签名必须声明同名函数：{declaration}");
+                }
+
+                sb.Append($"export declare {signature};\n");
             }
 
-            sb.Append($"/** {info.Description ?? info.Signature} */\n");
-            sb.Append($"export declare const {name}: unknown;\n\n");
+            sb.Append('\n');
         }
 
-        sb.Append("/** 创建组件实例内的响应式状态。 */\n");
-        sb.Append("export declare function ref<T>(value: T): Ref<T>;\n");
-        sb.Append("export declare function ref<T>(): Ref<T | undefined>;\n\n");
-        sb.Append("/** 把 props 转为保持连接的只读 ref。 */\n");
-        sb.Append(
-            "export declare function toRefs<T extends object>(\n  props: T\n): { [K in keyof T]: ReadonlyRef<T[K]> };\n\n");
-
         sb.Append("/** Vue 模板中识别组件所需的构造签名。 */\n");
-        sb.Append("export type DefineComponent<Props = Record<string, unknown>> = {\n");
-        sb.Append("  new (...args: any[]): { $props: Props };\n");
+        sb.Append("export type DefineComponent<Props = Record<string, unknown>, Emit = {}> = {\n");
+        sb.Append("  new (...args: any[]): { $props: Props; $emit: Emit };\n");
         sb.Append("  $props: Props;\n");
         sb.Append("};\n\n");
 
@@ -141,17 +156,26 @@ public static class TypesGenerator {
 
             foreach ((string signalName, var signal) in component.Signals) {
                 string eventName = "on" + char.ToUpperInvariant(signalName[0]) + signalName.Substring(1);
-                string parameters = string.Join(", ",
-                    signal.Args.Select((type, index) => $"arg{index}: {TsTypeForMeta(type)}"));
-
-                sb.Append($"  {JsonEscape(eventName)}?: ({parameters}) => void;\n");
+                sb.Append($"  /** 模板事件 @{signalName} 的处理函数。 */\n");
+                sb.Append($"  {JsonEscape(eventName)}?: ({SignalParameters(signal)}) => void;\n");
             }
 
             sb.Append("}\n\n");
+
+            if (component.Signals.Count > 0) {
+                sb.Append($"export interface {component.Tag}Emits {{\n");
+                foreach ((string name, var signal) in component.Signals) {
+                    string args = SignalParameters(signal);
+                    string rest = args.Length == 0 ? "" : $", {args}";
+                    sb.Append($"  (event: {JsonEscape(name)}{rest}): void;\n");
+                }
+
+                sb.Append("}\n\n");
+            }
         }
 
         foreach (var component in meta.Components) {
-            sb.Append($"export declare const {component.Tag}: DefineComponent<{component.Tag}Props>;\n");
+            sb.Append($"export declare const {component.Tag}: {ComponentType(component)};\n");
         }
 
         if (meta.Components.Count > 0) {
@@ -161,43 +185,62 @@ public static class TypesGenerator {
         var markupTypeNames = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach ((string tag, var markup) in meta.Markup) {
             string typeName = PascalCase(tag) + "Props";
-            if (tag == "button" && meta.Components.Any(c => c.Tag == "Button")) {
-                markupTypeNames[tag] = "ButtonProps";
+            if (markup.Role == "button" && meta.Components.FirstOrDefault(c => c.Tag == "Button") is { } button) {
+                markupTypeNames[tag] = ComponentType(button);
                 continue;
             }
 
-            if (markup.Role == "text" &&
-                meta.Components.FirstOrDefault(c => c.Tag == "Label") is not null) {
-                markupTypeNames[tag] = typeName;
+            markupTypeNames[tag] = $"DefineComponent<{typeName}>";
+            if (markup.Role == "text" && meta.Components.Any(c => c.Tag == "Label")) {
                 sb.Append($"export interface {typeName} extends LabelProps {{\n}}\n\n");
                 continue;
             }
 
             if (markup.Role == "button") {
-                markupTypeNames[tag] = typeName;
                 sb.Append($"export interface {typeName} extends CommonProps {{\n");
                 sb.Append("  \"onClick\"?: () => void;\n");
                 sb.Append("}\n\n");
                 continue;
             }
 
-            markupTypeNames[tag] = typeName;
             sb.Append($"export interface {typeName} extends CommonProps {{\n}}\n\n");
         }
 
-        sb.Append("declare module 'vue' {\n");
-        sb.Append("  export interface GlobalComponents {\n");
+        sb.Append("export interface YuriComponents {\n");
         foreach (var component in meta.Components) {
-            sb.Append($"    {component.Tag}: DefineComponent<{component.Tag}Props>;\n");
+            sb.Append($"  {component.Tag}: {ComponentType(component)};\n");
         }
 
         foreach ((string tag, string typeName) in markupTypeNames) {
-            sb.Append($"    {tag}: DefineComponent<{typeName}>;\n");
+            sb.Append($"  {tag}: {typeName};\n");
         }
 
-        sb.Append("  }\n");
+        sb.Append("}\n\n");
+        sb.Append("declare module 'vue' {\n");
+        sb.Append("  export interface GlobalComponents extends YuriComponents {}\n");
         sb.Append("}\n");
         return sb.ToString();
+    }
+
+    private static void AddWebEvents(JsonObject tag, JsonArray attributes, Dictionary<string, MetadataSignal> signals)
+    {
+        if (signals.Count == 0) {
+            return;
+        }
+
+        var events = new JsonArray();
+        foreach ((string name, var signal) in signals) {
+            string handler = $"({SignalParameters(signal)}) => void";
+            string description = $"模板事件 @{name}，回调签名为 `{handler}`。";
+            IrJson.AddNode(events, new JsonObject { ["name"] = name, ["type"] = handler, ["description"] = description });
+            IrJson.AddNode(attributes, new JsonObject {
+                ["name"] = $"@{name}",
+                ["description"] = description,
+                ["value"] = new JsonObject { ["kind"] = "expression", ["type"] = handler, ["required"] = true }
+            });
+        }
+
+        tag["js"] = new JsonObject { ["events"] = events };
     }
 
     private static JsonObject BuildWebTypes(Metadata meta)
@@ -235,13 +278,6 @@ public static class TypesGenerator {
                 }
             }
 
-            foreach (string signalName in component.Signals.Keys) {
-                IrJson.AddNode(attributes, new JsonObject {
-                    ["name"] = $"@{signalName}",
-                    ["description"] = $"事件 {signalName}"
-                });
-            }
-
             foreach ((string common, var prop) in meta.CommonProperties) {
                 IrJson.AddNode(attributes, new JsonObject {
                     ["name"] = common,
@@ -255,26 +291,30 @@ public static class TypesGenerator {
                 });
             }
 
-            IrJson.AddNode(tags, new JsonObject {
+            var element = new JsonObject {
                 ["name"] = component.Tag,
                 ["description"] = $"{component.Kind} 原生控件",
                 ["attributes"] = attributes
-            });
+            };
+            AddWebEvents(element, attributes, component.Signals);
+            IrJson.AddNode(tags, element);
         }
 
         foreach ((string tag, var markup) in meta.Markup) {
             var attrList = new JsonArray();
             IrJson.AddNode(attrList, new JsonObject { ["name"] = "class", ["description"] = "静态 class" });
             IrJson.AddNode(attrList, new JsonObject { ["name"] = ":class", ["description"] = "动态 class 对象" });
-            if (markup.Role == "button") {
-                IrJson.AddNode(attrList, new JsonObject { ["name"] = "@click", ["description"] = "点击事件" });
-            }
-
-            IrJson.AddNode(tags, new JsonObject {
+            var element = new JsonObject {
                 ["name"] = tag,
                 ["description"] = $"映射为 {markup.Role} 的受支持标签",
                 ["attributes"] = attrList
-            });
+            };
+            if (markup.Role == "button") {
+                var button = meta.Components.FirstOrDefault(c => c.Tag == "Button");
+                AddWebEvents(element, attrList, button?.Signals ?? new() { ["click"] = new MetadataSignal() });
+            }
+
+            IrJson.AddNode(tags, element);
         }
 
         return new JsonObject {
@@ -282,6 +322,7 @@ public static class TypesGenerator {
             ["name"] = "yuri-ui",
             ["version"] = "1.0.0",
             ["description-markup"] = "markdown",
+            ["js-types-syntax"] = "typescript",
             ["contributions"] = new JsonObject {
                 ["html"] = new JsonObject {
                     ["tags"] = tags,
