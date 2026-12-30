@@ -26,6 +26,10 @@ public abstract class SymbolInfo {
     public SourceLoc Loc = new();
 }
 
+public sealed class TextImportSymbol : SymbolInfo {
+    public string Text = "";
+}
+
 public sealed class StateRefSymbol : SymbolInfo {
     public string Name = "";
     public TsType Type = TsType.Any();
@@ -331,6 +335,31 @@ public sealed class ScriptAnalyzer {
         }
 
         if (moduleName.StartsWith('.')) {
+            if (moduleName.EndsWith("?raw", StringComparison.Ordinal)) {
+                if (statement.DefaultName is null || statement.HasNamed || statement.NamespaceImport) {
+                    Report(start, end, "文本资源需要默认导入", "例如 import code from './counter.vue?raw'");
+                    return;
+                }
+
+                try {
+                    string path = Path.GetFullPath(moduleName[..^4], Path.GetDirectoryName(_file)!);
+                    Output.TextFiles.Add(path);
+                    string text = File.ReadAllText(path, new System.Text.UTF8Encoding(false, true));
+                    if (text.Contains('\0')) {
+                        Report(start, end, "文本资源不能包含空字符");
+                        return;
+                    }
+
+                    _rootScope.Symbols[statement.DefaultName] = new TextImportSymbol {
+                        Text = text.ReplaceLineEndings("\n"), Loc = locSpan
+                    };
+                } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) {
+                    Report(start, end, $"无法读取文本资源 {moduleName}，{ex.Message}");
+                }
+
+                return;
+            }
+
             if (!moduleName.EndsWith(".vue", StringComparison.OrdinalIgnoreCase)) {
                 Report(start, end, $"暂不支持导入 \"{moduleName}\"", "局部组件请导入相对于当前文件的 .vue 文件");
                 return;
@@ -1548,6 +1577,10 @@ public sealed class ScriptAnalyzer {
                 );
             }
             case CallExprAst call: {
+                if (call.Callee is MemberExprAst { Property: "split" }) {
+                    return LowerCall(call, ctx);
+                }
+
                 if (ctx.Context == LowerContextKind.TemplateRead || ctx.Context == LowerContextKind.ClassBinding) {
                     return Fail(ctx, node, "绑定表达式必须纯读，不能调用函数", "请在事件中调用函数，或改用 ref 派生的表达式");
                 }
@@ -1629,6 +1662,8 @@ public sealed class ScriptAnalyzer {
         }
 
         switch (sym) {
+            case TextImportSymbol resource:
+                return Make(new LiteralExpr { Value = resource.Text }, TsType.String(), loc);
             case StateRefSymbol state:
                 if (ctx.Context == LowerContextKind.Script) {
                     return Fail(ctx, ident, $"ref \"{name}\" 必须显式使用 .value",
@@ -2129,6 +2164,27 @@ public sealed class ScriptAnalyzer {
 
         if (node.Callee is MemberExprAst member) {
             string method = member.Property;
+            if (method == "split") {
+                if (node.Args.Count != 1 || node.Args[0] is not LiteralAst { Value: string separator }
+                    || separator.Length == 0) {
+                    return CallFail("split 需要一个非空字符串字面量作为分隔符");
+                }
+
+                var source = LowerExpression(member.Object, ctx);
+                if (source is null) {
+                    return null;
+                }
+
+                if (source.Type.Kind != TypeKind.String) {
+                    return CallFail("split 只能用于字符串");
+                }
+
+                return Make(new CallExpr {
+                    Call = new CallInfo { Kind = "split" },
+                    Args = [source.Expr, new LiteralExpr { Value = separator, Type = TsType.String(), Loc = loc }]
+                }, TsType.ArrayOf(TsType.String()), loc);
+            }
+
             if (method == "map") {
                 var source = LowerExpression(member.Object, ctx);
                 if (source is null) {

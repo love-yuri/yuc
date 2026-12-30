@@ -202,8 +202,10 @@ public static class WatchCommand {
             }
 
             foreach (var block in result.Ir.Blocks.Values) {
-                if (!watched.ContainsKey(block.SourceFile)) {
-                    watched[block.SourceFile] = StateOf(block.SourceFile);
+                foreach (string path in block.TextFiles.Prepend(block.SourceFile)) {
+                    if (!watched.ContainsKey(path)) {
+                        watched[path] = StateOf(path);
+                    }
                 }
             }
 

@@ -331,8 +331,10 @@ public static class Cli {
             var deps = new List<string>();
             var seen = new HashSet<string>(StringComparer.Ordinal);
             foreach (var block in allBlocks) {
-                if (seen.Add(block.SourceFile)) {
-                    deps.Add(block.SourceFile);
+                foreach (string path in block.TextFiles.Prepend(block.SourceFile)) {
+                    if (seen.Add(path)) {
+                        deps.Add(path);
+                    }
                 }
             }
 
@@ -439,6 +441,12 @@ public static class Cli {
         {
             if (!blocks.TryGetValue(id, out var block)) {
                 return;
+            }
+
+            foreach (string path in block.TextFiles) {
+                if (seen.Add(path)) {
+                    output.Add(path);
+                }
             }
 
             foreach (string dep in block.Imports) {

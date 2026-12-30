@@ -697,6 +697,39 @@ public static class Program
                             rules[1]!["value"]!.GetValue<uint>() == 0xff059669, cpp);
                 } finally { Cleanup(dir); }
             });
+            await Test("文本资源参与依赖跟踪，分行后可用下标作键，命令带预览动作", async () =>
+            {
+                var dir = TempDir();
+                try {
+                    WriteFile(dir, "sample.txt", "x\r\nx\r\n");
+                    WriteFile(dir, "app.vue", """
+                        <script setup lang="ts">
+                        import source from './sample.txt?raw'
+                        import { clipboard_set_text } from '@yuri/platform'
+                        import { ref } from 'yuri-ui'
+                        const code = ref(source)
+                        function copy(): void { clipboard_set_text(code.value) }
+                        </script>
+                        <template>
+                          <VBox>
+                            <Label v-for="(line, i) in code.split('\n')" :key="i">{{ i + 1 }} {{ line }}</Label>
+                            <Button @click="copy">复制</Button>
+                          </VBox>
+                        </template>
+                        """);
+                    var r = await Run(["build", "app.vue", "--out", "gen", "--depfile", "app.d"], dir);
+                    Require(r.Code == 0, r.Stderr);
+                    var cpp = File.ReadAllText(Path.Combine(dir, "gen", "app.cppm"));
+                    Require(cpp.Contains("split_text(") && cpp.Contains("x\\nx\\n") &&
+                            cpp.Contains("static_cast<void>(yuri::platform::clipboard_set_text") && cpp.Split("double i)").Length == 3, cpp);
+                    Require(File.ReadAllText(Path.Combine(dir, "app.d")).Contains("sample.txt"), cpp);
+                    var ir = await Run(["ir", "app.vue", "--out", "page.json"], dir);
+                    Require(ir.Code == 0, ir.Stderr);
+                    var page = JsonNode.Parse(File.ReadAllText(Path.Combine(dir, "page.json")))!;
+                    Require(page["blocks"]!["app.vue"]!["root"]!["children"]![0]!["list"]!["indexName"]!.GetValue<string>() == "i", cpp);
+                    Require(page["previewMetadata"]!["modules"]!["@yuri/platform"]!["exports"]!["clipboard_set_text"]!["preview"]!["actions"]![0]!["type"]!.GetValue<string>() == "copyText", cpp);
+                } finally { Cleanup(dir); }
+            });
             await Test("纯布局组件可以省略 script 块", async () =>
             {
                 var dir = TempDir();

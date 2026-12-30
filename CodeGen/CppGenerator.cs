@@ -969,6 +969,10 @@ public static class CppGenerator {
             string args = string.Join(", ", expr.Args.Select(a => EmitValue(a, ctx)));
             string prefix = Prefix(ctx);
             var call = expr.Call;
+            if (call.Kind == "split") {
+                return $"yuri::ui::views::split_text({args})";
+            }
+
             if (call.Kind == "localFunction") {
                 return $"{prefix}{FunctionName(call.Name)}({args})";
             }
@@ -1010,6 +1014,18 @@ public static class CppGenerator {
         {
             string prefix = Prefix(ctx);
             switch (expr) {
+                case CallExpr { Call.Kind: "split" } split: {
+                    var source = EmitTpl(split.Args[0], ctx);
+                    if (!source.Reactive) {
+                        return new TplResult { Code = EmitValue(split, ctx), Reactive = false };
+                    }
+
+                    string separator = EmitValue(split.Args[1], ctx);
+                    return new TplResult {
+                        Code = $"({source.Code}).map([](const auto &text) {{ return yuri::ui::views::split_text(text, {separator}); }})",
+                        Reactive = true
+                    };
+                }
                 case LiteralExpr literal:
                     return new TplResult { Code = CppRawLiteral(literal.Value), Reactive = false };
                 case RefExpr r:
