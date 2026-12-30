@@ -257,11 +257,18 @@ public static class NewProjectCommand {
                     linkWorkingTree
                         ? $"依赖目录：{frameworkRel}（链接 -> {localRepoPath}）"
                         : $"依赖目录：{frameworkRel}");
-                stdout.WriteLine("构建命令：");
+                stdout.WriteLine("进入项目目录并构建：");
+                string directory = string.IsNullOrWhiteSpace(outputOption) ? name : QuoteDirectory(projectRoot);
+                stdout.WriteLine($"  cd {directory}");
                 stdout.WriteLine("  cmake -S . -B build -G Ninja");
                 stdout.WriteLine($"  cmake --build build --target {name}");
                 stdout.WriteLine("检查与预览：");
                 stdout.WriteLine("  yuc check src/app.vue");
+                if (name != "yuri-ui-preview" && File.Exists(Path.Combine(frameworkPath, "preview", "CMakeLists.txt"))) {
+                    stdout.WriteLine("  cmake --build build --target yuri-ui-preview");
+                } else {
+                    stdout.WriteLine("  请先将预编译的 yuri-ui-preview 放到 yuc 同目录或加入 PATH。");
+                }
                 stdout.WriteLine("  yuc watch src/app.vue --preview");
                 return 0;
             } catch (Exception ex) {
@@ -286,6 +293,16 @@ public static class NewProjectCommand {
             stderr.WriteLine($"yuc 错误：{ex.Message}");
             return 1;
         }
+    }
+
+    private static string QuoteDirectory(string path)
+    {
+        // 防止 PowerShell 和 POSIX shell 展开路径中的变量或命令。
+        if (OperatingSystem.IsWindows()) {
+            return "\"" + path.Replace("`", "``").Replace("$", "`$") + "\"";
+        }
+
+        return "'" + path.Replace("'", "'\\''") + "'";
     }
 
     private static readonly HashSet<string> SkippedDirectories = new(StringComparer.OrdinalIgnoreCase) {
@@ -436,6 +453,11 @@ public static class NewProjectCommand {
             $"  target_sources({name} PRIVATE FILE_SET app_modules TYPE CXX_MODULES BASE_DIRS src FILES ${{app_modules}})\n" +
             "endif()\n" +
             $"target_link_libraries({name} PRIVATE yuri_lib)\n" +
+            "\n" +
+            "# 框架作为子项目时默认跳过预览器，按需单独构建。\n" +
+            "if(NOT ANDROID AND NOT TARGET yuri-ui-preview AND EXISTS \"${YURI_SOURCE_DIR}/preview/CMakeLists.txt\")\n" +
+            "  add_subdirectory(\"${YURI_SOURCE_DIR}/preview\" preview EXCLUDE_FROM_ALL)\n" +
+            "endif()\n" +
             "\n" +
             $"yuri_add_views({name}\n" +
             "  FILES src/app.vue\n" +

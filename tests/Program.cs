@@ -984,6 +984,11 @@ public static class Program
                     var project = Path.Combine(dir, "third party project");
                     var r = await Run(["create", "radio", "--output", project, "--libs-dir", "third_party", "--repo", fixture], dir);
                     Require(r.Code == 0, r.Stdout + r.Stderr);
+                    const string configure = "  cmake -S . -B build -G Ninja";
+                    string quotedProject = OperatingSystem.IsWindows() ? $"\"{project}\"" : $"'{project}'";
+                    Require(r.Stdout.Contains($"  cd {quotedProject}{Environment.NewLine}{configure}"), r.Stdout);
+                    const string previewBuild = "cmake --build build --target yuri-ui-preview";
+                    Require(!r.Stdout.Contains(previewBuild) && r.Stdout.Contains("PATH"), r.Stdout);
                     Require(File.Exists(Path.Combine(project, "CMakeLists.txt")), "缺少 CMakeLists.txt");
                     Require(File.Exists(Path.Combine(project, "src", "app.vue")), "缺少 src/app.vue");
                     Require(File.Exists(Path.Combine(project, "src", "main.cpp")), "缺少 src/main.cpp");
@@ -998,6 +1003,8 @@ public static class Program
                     var cmake = File.ReadAllText(Path.Combine(project, "CMakeLists.txt"));
                     Require(cmake.Contains("third_party/yuri-ui") && !cmake.Contains("libs/yuri-ui"), cmake);
                     Require(cmake.Contains("include(\"${YURI_SOURCE_DIR}/cmake/yuri-ui-views.cmake\")"), cmake);
+                    Require(cmake.Contains("EXISTS \"${YURI_SOURCE_DIR}/preview/CMakeLists.txt\""), cmake);
+                    Require(cmake.Contains("add_subdirectory(\"${YURI_SOURCE_DIR}/preview\" preview EXCLUDE_FROM_ALL)"), cmake);
                     Require(cmake.Contains("cmake_diagnostic(SET CMD_EXPERIMENTAL IGNORE)"), cmake);
                     Require(cmake.Contains("\n\nproject("), cmake);
                     Require(!cmake.Contains("OUTPUT_DIRECTORY"), "默认应生成到源码目录的 generated/，不应覆盖到构建目录");
@@ -1015,9 +1022,13 @@ public static class Program
                     Require(File.ReadAllText(linkedMarker) == "updated", "目录链接应反映本地框架修改");
 
                     // --copy 显式复制工作区
-                    var copyProject = Path.Combine(dir, "copied project");
-                    var copyRun = await Run(["create", "copied", "--output", copyProject, "--repo", fixture, "--copy"], dir);
+                    WriteFile(fixture, "preview/CMakeLists.txt", "add_executable(yuri-ui-preview)\n");
+                    var copyProject = Path.Combine(dir, "copied");
+                    var copyRun = await Run(["create", "copied", "--repo", fixture, "--copy"], dir);
                     Require(copyRun.Code == 0, copyRun.Stdout + copyRun.Stderr);
+                    Require(copyRun.Stdout.Contains($"  cd copied{Environment.NewLine}{configure}"), copyRun.Stdout);
+                    int buildIndex = copyRun.Stdout.IndexOf(previewBuild, StringComparison.Ordinal);
+                    Require(buildIndex >= 0 && buildIndex < copyRun.Stdout.IndexOf("yuc watch src/app.vue --preview", StringComparison.Ordinal), copyRun.Stdout);
                     Require(
                         (File.GetAttributes(Path.Combine(copyProject, "libs", "yuri-ui")) & FileAttributes.ReparsePoint) == 0,
                         "--copy 应复制目录而不是创建链接");

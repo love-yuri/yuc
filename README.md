@@ -56,6 +56,31 @@ yuc create <name> [--output dir] [--libs-dir dir] [--repo url-or-path] [--ref ta
   显式传 `--copy` 才复制工作区快照。传 `--ref` 时按 Git 检出指定版本。
 - `snapshot`：**无窗口**离屏渲染组件快照，用于样式、状态和动画调试（见下文）。
 
+## 新项目的构建与预览
+
+在桌面平台上，`yuc create` 生成的项目可以直接构建框架提供的预览器。只构建应用时可以跳过最后两步。
+
+```bash
+yuc create demo
+cd demo
+cmake -S . -B build -G Ninja
+cmake --build build --target demo
+yuc check src/app.vue
+cmake --build build --target yuri-ui-preview
+yuc watch src/app.vue --preview
+```
+
+`watch` 和 `snapshot` 都能从项目的 `build/preview/` 找到预览器。修改 Vue 文件后无需重新构建预览器。
+
+如果旧项目提示找不到 `yuri-ui-preview` 目标，且框架包含 `preview/CMakeLists.txt`，可在项目的
+`CMakeLists.txt` 引入框架的 `add_subdirectory` 之后加入以下内容，再重新运行配置和预览器构建命令。
+
+```cmake
+if(NOT ANDROID AND NOT TARGET yuri-ui-preview)
+  add_subdirectory("${YURI_SOURCE_DIR}/preview" preview EXCLUDE_FROM_ALL)
+endif()
+```
+
 ## 无窗口调试（推荐）
 
 验证 CSS 状态、伪元素、渐变、阴影、过渡和关键帧时，不需要打开窗口或在真实界面里模拟鼠标点击。
@@ -80,8 +105,9 @@ yuc snapshot src/views/hello.vue --out build/hello.png \
   --preview /path/to/pixel-journey/build/preview/yuri-ui-preview
 ```
 
-预览器默认按以下顺序查找：`--preview <path>`、环境变量 `YURI_PREVIEW_EXECUTABLE`、
-`yuc` 同目录的 `yuri-ui-preview(.exe)`、`PATH`。预览器由框架仓库构建：
+`snapshot` 依次检查 `--preview <path>`、环境变量 `YURI_PREVIEW_EXECUTABLE` 或 `YURI_PREVIEW_EXE`、
+`yuc` 同目录、项目和框架的常用构建目录、`PATH`，最后扫描当前目录下其他以 `build` 开头的目录。
+也可以在框架仓库根目录独立构建预览器。
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
