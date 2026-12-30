@@ -378,6 +378,11 @@ public static class IrJson {
                 obj["paramType"] = SerializeType(map.ParamType);
                 obj["body"] = SerializeExpr(map.Body);
             break;
+            case ModelUpdateExpr update:
+                obj["target"] = SerializeRefTarget(update.Target);
+                obj["argIndex"] = update.ArgIndex;
+                obj["targetType"] = SerializeType(update.TargetType);
+            break;
         }
 
         obj["type"] = SerializeType(expr.Type);

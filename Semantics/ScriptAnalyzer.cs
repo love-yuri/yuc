@@ -120,6 +120,13 @@ public sealed class LoweredExpr {
     public TsType Type = null!;
 }
 
+public sealed class TemplateModelTarget {
+    public RefTarget Target = null!;
+    public Expr ReadExpr = null!;
+    public TsType Type = TsType.Any();
+    public string Name = "";
+}
+
 public sealed class ScriptAnalyzer {
     private readonly Dictionary<string, EmitDecl> _componentEmits = new();
     private readonly Dictionary<string, PropDecl> _componentProps = new();
@@ -2519,6 +2526,160 @@ public sealed class ScriptAnalyzer {
         };
 
         return LowerExpression(ast, ctx);
+    }
+
+    public TemplateModelTarget? ParseTemplateModel(string code, int absoluteStartOffset, Scope scope)
+    {
+        ExprAst ast;
+        try {
+            ast = ScriptParser.ParseExpressionOnly(code);
+        } catch (ScriptParseException ex) {
+            Report(
+                absoluteStartOffset + ex.Start,
+                absoluteStartOffset + ex.End,
+                $"v-model 表达式语法错误：{ex.Message}",
+                null,
+                "TEMPLATE_PARSE_ERROR"
+            );
+
+            return null;
+        }
+
+        int endAbs = absoluteStartOffset + code.Length;
+        if (ast is not IdentExprAst ident) {
+            if (ast is MemberExprAst member && member.Object is IdentExprAst objIdent &&
+                _rootScope.Symbols.TryGetValue(objIdent.Name, out var maybeProps) &&
+                maybeProps is PropObjectSymbol) {
+                Report(
+                    absoluteStartOffset,
+                    endAbs,
+                    "props 是只读的，不能作为 v-model 目标",
+                    "把修改通过事件交给父组件，或改用组件内的 ref",
+                    "MODEL_TARGET_READONLY"
+                );
+            } else {
+                Report(
+                    absoluteStartOffset,
+                    endAbs,
+                    "v-model 目标必须是可写的 ref 变量",
+                    "例如 v-model=\"count\"；不支持写入字段或下标",
+                    "MODEL_TARGET_INVALID"
+                );
+            }
+
+            return null;
+        }
+
+        string name = ident.Name;
+        var sym = Lookup(name, scope);
+        if (sym is null) {
+            if (_componentProps.ContainsKey(name)) {
+                Report(
+                    absoluteStartOffset,
+                    endAbs,
+                    $"prop \"{name}\" 是只读的，不能作为 v-model 目标",
+                    "把修改通过事件交给父组件，或改用组件内的 ref",
+                    "MODEL_TARGET_READONLY"
+                );
+            } else {
+                Report(
+                    absoluteStartOffset,
+                    endAbs,
+                    $"未知标识符 \"{name}\"",
+                    "v-model 需要绑定到脚本中通过 ref 声明的状态",
+                    "MODEL_TARGET_INVALID"
+                );
+            }
+
+            return null;
+        }
+
+        var loc = _fullSource.Loc(absoluteStartOffset, endAbs);
+        switch (sym) {
+            case StateRefSymbol state:
+                if (!state.Writable) {
+                    Report(
+                        absoluteStartOffset,
+                        endAbs,
+                        $"状态 \"{name}\" 是只读的，不能作为 v-model 目标",
+                        "把状态声明为 const name = ref(...)",
+                        "MODEL_TARGET_READONLY"
+                    );
+
+                    return null;
+                }
+
+                return new TemplateModelTarget {
+                    Name = state.Name,
+                    Type = state.Type,
+                    Target = new RefTargetRef { Name = state.Name },
+                    ReadExpr = new RefExpr { Name = state.Name, Type = state.Type, Loc = loc }
+                };
+            case PropRefSymbol prop:
+                Report(
+                    absoluteStartOffset,
+                    endAbs,
+                    $"prop \"{prop.PropName}\" 是只读的，不能作为 v-model 目标",
+                    "把修改通过事件交给父组件，或改用组件内的 ref",
+                    "MODEL_TARGET_READONLY"
+                );
+
+                return null;
+            case AppStateSymbol app:
+                if (!app.Writable) {
+                    Report(
+                        absoluteStartOffset,
+                        endAbs,
+                        $"原生状态 \"{name}\" 是只读的，不能作为 v-model 目标",
+                        "只读状态请通过模块命令修改",
+                        "MODEL_TARGET_READONLY"
+                    );
+
+                    return null;
+                }
+
+                return new TemplateModelTarget {
+                    Name = name,
+                    Type = app.Type,
+                    Target = new RefTargetAppState { Module = app.Module, Name = app.Name },
+                    ReadExpr = new AppStateExpr {
+                        Module = app.Module,
+                        Name = app.Name,
+                        Type = app.Type,
+                        Loc = loc
+                    }
+                };
+            case LocalVarSymbol local:
+                Report(
+                    absoluteStartOffset,
+                    endAbs,
+                    $"\"{local.Name}\" 是只读局部变量，不能作为 v-model 目标",
+                    "v-model 只能绑定可写的 ref",
+                    "MODEL_TARGET_INVALID"
+                );
+
+                return null;
+            case PlainLocalSymbol plain:
+                Report(
+                    absoluteStartOffset,
+                    endAbs,
+                    $"变量 \"{name}\" 不是 ref，不能作为 v-model 目标",
+                    $"请改为 const {name} = ref(...)（声明于 {plain.Loc.Line} 行）",
+                    "NON_REACTIVE_VARIABLE"
+                );
+
+                return null;
+            default:
+                Report(
+                    absoluteStartOffset,
+                    endAbs,
+                    $"\"{name}\" 不能作为 v-model 目标",
+                    "v-model 只能绑定到脚本中可写的 ref",
+                    "MODEL_TARGET_INVALID"
+                );
+
+                return null;
+        }
     }
 
     public Expr? ParseTemplateEvent(string code, int absoluteStartOffset, Scope scope)

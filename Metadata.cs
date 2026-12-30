@@ -23,6 +23,8 @@ public sealed class MetadataComponent {
     public string? Direction;
     public string Factory = "";
     public string Kind = "container";
+    public string? ModelEvent;
+    public string? ModelProp;
     public Dictionary<string, MetadataProperty> Properties = new();
     public Dictionary<string, MetadataSignal> Signals = new();
     public string Tag = "";
@@ -271,6 +273,11 @@ public static class MetadataLoader {
                     CreateMethod = GetString(c, "createMethod") ?? "",
                     Children = GetString(c, "children") ?? "many"
                 };
+
+                if (c["model"] is JsonObject model) {
+                    component.ModelProp = GetString(model, "prop");
+                    component.ModelEvent = GetString(model, "event");
+                }
 
                 if (c["properties"] is JsonObject props) {
                     foreach ((string propName, var propNode) in props) {

@@ -195,6 +195,14 @@ public sealed class CallExpr : Expr {
     public override string K => "call";
 }
 
+/// <summary>把事件参数写回可写 ref，用于 v-model 的更新事件。</summary>
+public sealed class ModelUpdateExpr : Expr {
+    public int ArgIndex;
+    public RefTarget Target = null!;
+    public TsType TargetType = TsType.Any();
+    public override string K => "modelUpdate";
+}
+
 public sealed class ObjectField {
     public string Key = "";
     public Expr Value = null!;

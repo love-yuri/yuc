@@ -31,11 +31,20 @@ public sealed class ParsedDynamicClass {
     public Expr When = null!;
 }
 
+public sealed class ParsedModel {
+    public string Arg = "";
+    public TemplateProp Prop = null!;
+    public Expr ReadExpr = null!;
+    public RefTarget Target = null!;
+    public TsType Type = TsType.Any();
+}
+
 public sealed class ParsedProps {
     public List<ParsedBoundAttr> BoundAttrs = new();
     public bool DirectiveErrors;
     public List<ParsedDynamicClass> DynamicClasses = new();
     public List<ParsedEvent> Events = new();
+    public List<ParsedModel> Models = new();
     public bool HasKey;
     public Expr? KeyExpr;
     public TemplateProp? KeyProp;
@@ -519,8 +528,101 @@ public sealed class TemplateCompiler {
             return node;
         }
 
+        if (role == "slider") {
+            if (elementMeta.Native is null) {
+                _host.Report(locStart, locEnd, $"<{tag}> 缺少原生控件元数据");
+                return node;
+            }
+
+            node.Kind = "slider";
+            ApplyNativeModel(el, parsed, elementMeta.Native);
+            ApplyCommonAttrs(node, elementMeta.Native, parsed);
+            foreach (var ev in parsed.Events) {
+                ValidateNativeEvent(node, elementMeta.Native, ev);
+            }
+
+            foreach (var child in el.Children) {
+                if (child is TemplateText text && text.Content.Trim().Length == 0) {
+                    continue;
+                }
+
+                if (child is TemplateComment) {
+                    continue;
+                }
+
+                _host.Report(
+                    _host.TemplateStart + child.Start,
+                    _host.TemplateStart + child.End,
+                    $"<{tag}> 不支持子节点",
+                    "Slider 是输入控件，不能包含子节点",
+                    "INVALID_CHILD"
+                );
+
+                break;
+            }
+
+            return node;
+        }
+
         _host.Report(locStart, locEnd, $"无法确定标签 <{tag}> 的控件类型");
         return node;
+    }
+
+    private void ApplyNativeModel(TemplateElement el, ParsedProps parsed, MetadataComponent native)
+    {
+        if (parsed.Models.Count == 0) {
+            return;
+        }
+
+        if (parsed.Models.Count > 1) {
+            var duplicate = parsed.Models[1];
+            _host.Report(
+                _host.TemplateStart + duplicate.Prop.Start,
+                _host.TemplateStart + duplicate.Prop.End,
+                $"<{native.Tag}> 只能使用一个 v-model",
+                "原生输入控件只支持单个数据源",
+                "DUPLICATE_BINDING"
+            );
+        }
+
+        var model = parsed.Models[0];
+        string propName = native.ModelProp!;
+        string eventName = native.ModelEvent!;
+        string normalizedProp = NormalizeAttrName(propName);
+        bool propConflict =
+            parsed.StaticAttrs.Any(a => NormalizeAttrName(a.Name) == normalizedProp) ||
+            parsed.BoundAttrs.Any(a => NormalizeAttrName(a.Name) == normalizedProp);
+        bool eventConflict = parsed.Events.Any(e => e.Name == eventName);
+        if (propConflict || eventConflict) {
+            _host.Report(
+                _host.TemplateStart + model.Prop.Start,
+                _host.TemplateStart + model.Prop.End,
+                $"v-model 与显式的 :{propName} / @{eventName} 重复绑定",
+                "只保留 v-model，或改用 :prop 与 @event 分开绑定",
+                "DUPLICATE_BINDING"
+            );
+
+            return;
+        }
+
+        parsed.BoundAttrs.Add(new ParsedBoundAttr {
+            Name = propName,
+            Expr = model.ReadExpr,
+            Raw = model.Prop.ExpContent ?? "",
+            Prop = model.Prop,
+            ExprOffset = _host.TemplateStart + model.Prop.ExpStart
+        });
+
+        parsed.Events.Add(new ParsedEvent {
+            Name = eventName,
+            Expr = new ModelUpdateExpr {
+                Target = model.Target,
+                TargetType = model.Type,
+                ArgIndex = 0,
+                Type = TsType.Void()
+            },
+            Prop = model.Prop
+        });
     }
 
     private ParsedProps ParseElementProps(
@@ -731,11 +833,83 @@ public sealed class TemplateCompiler {
                 continue;
             }
 
+            if (dirName == "model") {
+                if (prop.Modifiers.Count > 0) {
+                    _host.Report(
+                        absStart,
+                        absEnd,
+                        $"暂不支持 v-model 修饰符 .{string.Join(".", prop.Modifiers)}",
+                        "v-model 会按目标类型自动处理布尔、数字和字符串",
+                        "UNSUPPORTED_DIRECTIVE"
+                    );
+
+                    result.DirectiveErrors = true;
+                    continue;
+                }
+
+                bool isComponent = meta.Kind == "component";
+                bool isNativeModel = meta.Kind == "native" && meta.Native is not null &&
+                                     !string.IsNullOrEmpty(meta.Native.ModelProp) &&
+                                     !string.IsNullOrEmpty(meta.Native.ModelEvent);
+                if (!isComponent && !isNativeModel) {
+                    string targetTag = meta.Native?.Tag ?? el.Tag;
+                    _host.Report(
+                        absStart,
+                        absEnd,
+                        $"<{targetTag}> 不支持 v-model",
+                        "v-model 只能用于带 model 声明的原生输入控件或局部组件",
+                        "UNSUPPORTED_DIRECTIVE"
+                    );
+
+                    result.DirectiveErrors = true;
+                    continue;
+                }
+
+                if (!isComponent && !string.IsNullOrEmpty(prop.Arg)) {
+                    _host.Report(
+                        absStart,
+                        absEnd,
+                        $"原生控件 <{meta.Native!.Tag}> 的 v-model 不支持参数 :{prop.Arg}",
+                        "原生控件使用固定的模型属性",
+                        "UNSUPPORTED_DIRECTIVE"
+                    );
+
+                    result.DirectiveErrors = true;
+                    continue;
+                }
+
+                if (string.IsNullOrWhiteSpace(prop.ExpContent)) {
+                    _host.Report(absStart, absEnd, "v-model 缺少绑定表达式", "例如 v-model=\"count\"");
+                    result.DirectiveErrors = true;
+                    continue;
+                }
+
+                string code = prop.ExpContent!;
+                int expOffset = _host.TemplateStart + prop.ExpStart;
+                string trimmed = code.Trim();
+                int trimmedStart = expOffset + (code.Length - code.TrimStart().Length);
+                var target = _host.Analyzer.ParseTemplateModel(trimmed, trimmedStart, scope);
+                if (target is null) {
+                    result.DirectiveErrors = true;
+                    continue;
+                }
+
+                result.Models.Add(new ParsedModel {
+                    Arg = prop.Arg ?? "",
+                    Prop = prop,
+                    ReadExpr = target.ReadExpr,
+                    Target = target.Target,
+                    Type = target.Type
+                });
+
+                continue;
+            }
+
             _host.Report(
                 absStart,
                 absEnd,
                 $"暂不支持的指令 v-{dirName}",
-                "首版支持 v-if、v-else-if、v-else、v-show、v-for、:prop、@event 和 :class",
+                "首版支持 v-if、v-else-if、v-else、v-show、v-for、:prop、@event、v-model 和 :class",
                 "UNSUPPORTED_DIRECTIVE"
             );
 
@@ -1547,6 +1721,98 @@ public sealed class TemplateCompiler {
                     Type = prop.Type
                 };
             }
+        }
+
+        foreach (var model in parsed.Models) {
+            string modelProp = string.IsNullOrEmpty(model.Arg) ? "modelValue" : model.Arg;
+            string modelEvent = "update:" + modelProp;
+            int modelStart = _host.TemplateStart + model.Prop.Start;
+            int modelEnd = _host.TemplateStart + model.Prop.End;
+            if (!propsByName.TryGetValue(modelProp, out var prop)) {
+                _host.Report(
+                    modelStart,
+                    modelEnd,
+                    $"子组件 <{el.Tag}> 没有 prop \"{modelProp}\"",
+                    $"在 defineProps 中声明 {modelProp}，或使用 v-model:prop 指定已有 prop",
+                    "UNKNOWN_PROP"
+                );
+
+                continue;
+            }
+
+            if (!emitsByName.TryGetValue(modelEvent, out var emit)) {
+                _host.Report(
+                    modelStart,
+                    modelEnd,
+                    $"子组件 <{el.Tag}> 没有声明事件 \"{modelEvent}\"",
+                    $"在 defineEmits 中声明 '{modelEvent}': [参数类型]",
+                    "UNKNOWN_EVENT"
+                );
+
+                continue;
+            }
+
+            if (node.ComponentProps.ContainsKey(modelProp) ||
+                node.ComponentEvents.ContainsKey(modelEvent) ||
+                parsed.Events.Any(e => e.Name == modelEvent)) {
+                _host.Report(
+                    modelStart,
+                    modelEnd,
+                    $"v-model 与显式的 :{modelProp} / @{modelEvent} 重复绑定",
+                    "只保留 v-model，或改用 :prop 与 @event 分开绑定",
+                    "DUPLICATE_BINDING"
+                );
+
+                continue;
+            }
+
+            if (emit.Args.Count != 1) {
+                _host.Report(
+                    modelStart,
+                    modelEnd,
+                    $"事件 \"{modelEvent}\" 需要且只能有 1 个参数，实际为 {emit.Args.Count} 个",
+                    "让 update 事件只接收一个更新后的值",
+                    "TYPE_MISMATCH"
+                );
+
+                continue;
+            }
+
+            if (!TypeOps.IsAssignable(model.Type, prop.Type)) {
+                _host.Report(
+                    modelStart,
+                    modelEnd,
+                    $"v-model 类型不匹配：prop \"{modelProp}\" 需要 {TypeOps.TypeToString(prop.Type)}，绑定值为 {TypeOps.TypeToString(model.Type)}",
+                    "检查父组件 ref 类型与子组件 defineProps 声明",
+                    "TYPE_MISMATCH"
+                );
+
+                continue;
+            }
+
+            if (!TypeOps.IsAssignable(emit.Args[0], model.Type)) {
+                _host.Report(
+                    modelStart,
+                    modelEnd,
+                    $"事件 \"{modelEvent}\" 的参数类型为 {TypeOps.TypeToString(emit.Args[0])}，无法写回 {TypeOps.TypeToString(model.Type)}",
+                    "让 update 事件的参数类型与父组件 ref 一致",
+                    "TYPE_MISMATCH"
+                );
+
+                continue;
+            }
+
+            seen.Add(modelProp);
+            node.ComponentProps[modelProp] = new ComponentPropBinding {
+                Expr = model.ReadExpr,
+                Type = prop.Type
+            };
+            node.ComponentEvents[modelEvent] = new ModelUpdateExpr {
+                Target = model.Target,
+                TargetType = model.Type,
+                ArgIndex = 0,
+                Type = TsType.Void()
+            };
         }
 
         foreach (var prop in info.Props) {

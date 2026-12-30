@@ -959,6 +959,13 @@ public static class CppGenerator {
                     return
                         $"yuri::ui::views::map_vector({source}, [&]({paramDecl}) -> {CppType(resultType)} {{ return {body}; }})";
                 }
+                case ModelUpdateExpr update: {
+                    string param = update.ArgIndex >= 0 && update.ArgIndex < ctx.EventParams.Count
+                        ? ctx.EventParams[update.ArgIndex]
+                        : "value";
+                    string target = RefTargetRef(update.Target, prefix);
+                    return $"{target}.set({CoerceToType(param, update.TargetType)})";
+                }
                 default:
                     return "0.0";
             }
@@ -1546,6 +1553,7 @@ public static class CppGenerator {
                     "container" => EmitContainer(node, ctx, true),
                     "label" => EmitLabel(node, ctx, true),
                     "button" => EmitButton(node, ctx, true),
+                    "slider" => EmitSlider(node, ctx, true),
                     _ => "yuri::ui::dsl::VBox()"
                 };
                 string styleExpr = BuildStyleExpr(node);
@@ -1578,6 +1586,7 @@ public static class CppGenerator {
                 "container" => EmitContainer(node, ctx, false),
                 "label" => EmitLabel(node, ctx, false),
                 "button" => EmitButton(node, ctx, false),
+                "slider" => EmitSlider(node, ctx, false),
                 "component" => EmitComponent(node, ctx),
                 "branch" => EmitBranch(node, ctx),
                 "list" => EmitList(node, ctx),
@@ -2222,6 +2231,49 @@ public static class CppGenerator {
             }
 
             return ("\"\"", "");
+        }
+
+        private string SliderValueSource(IrNode node, GenCtx ctx)
+        {
+            if (!node.Attrs.TryGetValue("value", out var attr)) {
+                return "yuri::ui::views::constant<double>(0.0)";
+            }
+
+            if (attr.HasStatic) {
+                return $"yuri::ui::views::constant<double>({FormatDouble(ToDouble(attr.Static))})";
+            }
+
+            if (attr.Expr is not null) {
+                var tpl = EmitTpl(attr.Expr, ctx);
+                if (tpl.Reactive) {
+                    return $"yuri::ui::views::value_expression({tpl.Code})";
+                }
+
+                return $"yuri::ui::views::constant<double>(static_cast<double>({tpl.Code}))";
+            }
+
+            return "yuri::ui::views::constant<double>(0.0)";
+        }
+
+        private string EmitSlider(IrNode node, GenCtx ctx, bool rich)
+        {
+            string valueSource = SliderValueSource(node, ctx);
+            string callback = "[](const float) {}";
+            if (node.Events.TryGetValue("changed", out var changed)) {
+                var eventCtx = new GenCtx {
+                    Receiver = ctx.Receiver,
+                    RowParams = ctx.RowParams,
+                    EventParams = new List<string> { "value" }
+                };
+                callback = Lambda("const float value", EmitEffect(changed, eventCtx));
+            }
+
+            var parts = new List<string>();
+            if (!rich) {
+                AppendCommonAttrs(parts, node, ctx);
+            }
+
+            return Chain($"yuri::ui::dsl::Slider({valueSource}, {callback})", parts);
         }
 
         private string EmitButton(IrNode node, GenCtx ctx, bool rich)

@@ -154,6 +154,13 @@ public static class TypesGenerator {
                 sb.Append($"  {JsonEscape(propName)}?: {TsTypeForMeta(prop.Type, prop.Values)};\n");
             }
 
+            if (component.ModelProp is not null && component.ModelEvent is not null &&
+                component.Properties.TryGetValue(component.ModelProp, out var modelProp)) {
+                string modelType = TsTypeForMeta(modelProp.Type, modelProp.Values);
+                sb.Append($"  \"modelValue\"?: {modelType};\n");
+                sb.Append($"  \"onUpdate:modelValue\"?: (value: {modelType}) => void;\n");
+            }
+
             foreach ((string signalName, var signal) in component.Signals) {
                 string eventName = "on" + char.ToUpperInvariant(signalName[0]) + signalName.Substring(1);
                 sb.Append($"  /** 模板事件 @{signalName} 的处理函数。 */\n");
@@ -168,6 +175,9 @@ public static class TypesGenerator {
                     string args = SignalParameters(signal);
                     string rest = args.Length == 0 ? "" : $", {args}";
                     sb.Append($"  (event: {JsonEscape(name)}{rest}): void;\n");
+                    if (name == component.ModelEvent && component.ModelProp is not null) {
+                        sb.Append($"  (event: \"update:modelValue\"{rest}): void;\n");
+                    }
                 }
 
                 sb.Append("}\n\n");

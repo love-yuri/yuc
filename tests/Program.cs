@@ -65,7 +65,7 @@ public static class Program
                     Require(r.Code == 1, "应为失败");
                     Require(r.Stderr.Contains("未知的 yuri-ui API \"computed\""), r.Stderr);
                     Require(r.Stderr.Contains("类型不匹配"), r.Stderr);
-                    Require(r.Stderr.Contains("暂不支持的指令 v-model"), r.Stderr);
+                    Require(r.Stderr.Contains("<Button> 不支持 v-model"), r.Stderr);
                     Require(r.Stderr.Contains("不支持属性 \"mystery\""), r.Stderr);
                     Require(r.Stderr.Contains("不支持的 CSS 属性 \"float\""), r.Stderr);
                     Require(System.Text.RegularExpressions.Regex.IsMatch(r.Stderr, @"bad\.vue:\d+:\d+: error"), r.Stderr);
@@ -241,7 +241,10 @@ public static class Program
                         sdk.Contains("(event: \"click\"): void;") && sdk.Contains("模板事件 @click"), sdk);
                     Require(sdk.Contains("Button: DefineComponent<ButtonProps, ButtonEmits>") &&
                         sdk.Contains("button: DefineComponent<ButtonProps, ButtonEmits>"), sdk);
+                    Require(sdk.Contains("(event: \"changed\", arg0: number): void;") &&
+                        sdk.Contains("(event: \"update:modelValue\", arg0: number): void;"), sdk);
                     Require(sdk.Contains("h1: DefineComponent<H1Props>"), sdk);
+                    Require(sdk.Contains("export interface SliderProps") && sdk.Contains("modelValue") && sdk.Contains("onUpdate:modelValue"), sdk);
                     Require(!File.Exists(Path.Combine(outDir, "components.d.ts")), "组件类型应合并在 yuri-ui.d.ts 中");
                     Require(!File.Exists(Path.Combine(outDir, "app-player.d.ts")), "UI 库类型目录不应包含业务模块声明");
                     var webTypes = JsonNode.Parse(File.ReadAllText(Path.Combine(dir, "web-types.json")))!;
@@ -811,6 +814,104 @@ public static class Program
                     var text = File.ReadAllText(Path.Combine(outDir, "static.cppm"));
                     Require(text.Contains(".height(68.0f)"), text);
                     Require(text.Contains(".width(120.0f)"), text);
+                }
+                finally { Cleanup(dir); }
+            });
+            await Test("v-model 为局部组件和 Slider 生成共享同一个 Property 的双向绑定", async () =>
+            {
+                var dir = TempDir();
+                try
+                {
+                    WriteFile(dir, "child.vue",
+                        "<script setup lang=\"ts\">\nconst props = defineProps<{ modelValue: number }>();\nconst emit = defineEmits<{ 'update:modelValue': [number] }>();\n</script>\n" +
+                        "<template>\n  <Button @click=\"emit('update:modelValue', 1)\">{{ modelValue }}</Button>\n</template>\n");
+                    var file = WriteFile(dir, "parent.vue",
+                        "<script setup lang=\"ts\">\nimport { ref } from 'yuri-ui';\nimport Child from './child.vue';\nconst count = ref(0);\n</script>\n" +
+                        "<template>\n  <VBox>\n    <Child v-model=\"count\" />\n    <Slider v-model=\"count\" />\n  </VBox>\n</template>\n");
+                    var check = await Run(["check", file], dir);
+                    Require(check.Code == 0, check.Stderr);
+                    var outDir = Path.Combine(dir, "gen");
+                    var built = await Run(["build", file, "--out", outDir, "--root", dir], dir);
+                    Require(built.Code == 0, built.Stderr);
+                    var code = File.ReadAllText(Path.Combine(outDir, "parent.cppm"));
+                    Require(code.Contains(".model_value = yuri::ui::views::value_expression(self->count_.expression())"), code);
+                    Require(code.Contains(".update_model_value = [=](double update_modelValue_0)"), code);
+                    Require(code.Contains("self->count_.set(static_cast<double>(update_modelValue_0));"), code);
+                    Require(System.Text.RegularExpressions.Regex.IsMatch(code, @"yuri::ui::dsl::Slider\([^;]*count_\.expression\(\)"), code);
+                    Require(code.Contains("self->count_.set(static_cast<double>(value));"), code);
+
+                    var irFile = Path.Combine(dir, "parent.ir.json");
+                    var irRun = await Run(["ir", file, "--out", irFile], dir);
+                    Require(irRun.Code == 0, irRun.Stderr);
+                    var ir = JsonNode.Parse(File.ReadAllText(irFile))!;
+                    var children = ir["blocks"]!["parent.vue"]!["root"]!["children"]!.AsArray();
+                    Require(children[0]!["componentEvents"]!["update:modelValue"]!["k"]!.GetValue<string>() == "modelUpdate",
+                        children[0]!.ToJsonString());
+                    Require(children[1]!["events"]!["changed"]!["k"]!.GetValue<string>() == "modelUpdate",
+                        children[1]!.ToJsonString());
+                }
+                finally { Cleanup(dir); }
+            });
+            await Test("v-model 支持具名参数并校验目标、prop、事件与重复绑定", async () =>
+            {
+                var dir = TempDir();
+                try
+                {
+                    WriteFile(dir, "child.vue",
+                        "<script setup lang=\"ts\">\nconst props = defineProps<{ checked: boolean }>();\nconst emit = defineEmits<{ 'update:checked': [boolean] }>();\n</script>\n" +
+                        "<template>\n  <Button @click=\"emit('update:checked', true)\">切换</Button>\n</template>\n");
+                    var named = WriteFile(dir, "named.vue",
+                        "<script setup lang=\"ts\">\nimport { ref } from 'yuri-ui';\nimport Child from './child.vue';\nconst state = ref(false);\n</script>\n" +
+                        "<template><Child v-model:checked=\"state\" /></template>\n");
+                    var namedCheck = await Run(["check", named], dir);
+                    Require(namedCheck.Code == 0, namedCheck.Stderr);
+                    var namedOut = Path.Combine(dir, "named-gen");
+                    var namedBuild = await Run(["build", named, "--out", namedOut, "--root", dir], dir);
+                    Require(namedBuild.Code == 0, namedBuild.Stderr);
+                    var namedCode = File.ReadAllText(Path.Combine(namedOut, "named.cppm"));
+                    Require(namedCode.Contains(".checked = yuri::ui::views::value_expression(self->state_.expression())"), namedCode);
+                    Require(namedCode.Contains(".update_checked = [=](bool update_checked_0)"), namedCode);
+                    Require(namedCode.Contains("self->state_.set(static_cast<bool>(update_checked_0));"), namedCode);
+
+                    var ro = WriteFile(dir, "ro.vue",
+                        "<script setup lang=\"ts\">\nconst props = defineProps<{ title: string }>();\nconst emit = defineEmits<{ 'update:title': [string] }>();\n</script>\n" +
+                        "<template><Slider v-model=\"title\" /></template>\n");
+                    var roCheck = await Run(["check", ro], dir);
+                    Require(roCheck.Code == 1, "只读 prop 目标应报错");
+                    Require(roCheck.Stderr.Contains("只读的，不能作为 v-model 目标"), roCheck.Stderr);
+
+                    WriteFile(dir, "missing_emit.vue",
+                        "<script setup lang=\"ts\">\nconst props = defineProps<{ modelValue: number }>();\n</script>\n" +
+                        "<template><Button>ok</Button></template>\n");
+                    var missingEmit = WriteFile(dir, "missing_emit_parent.vue",
+                        "<script setup lang=\"ts\">\nimport { ref } from 'yuri-ui';\nimport Child from './missing_emit.vue';\nconst count = ref(0);\n</script>\n" +
+                        "<template><Child v-model=\"count\" /></template>\n");
+                    var missingEmitCheck = await Run(["check", missingEmit], dir);
+                    Require(missingEmitCheck.Code == 1, "缺少 update 事件应报错");
+                    Require(missingEmitCheck.Stderr.Contains("没有声明事件 \"update:modelValue\""), missingEmitCheck.Stderr);
+
+                    var wrong = WriteFile(dir, "wrong.vue",
+                        "<script setup lang=\"ts\">\nimport { ref } from 'yuri-ui';\nimport Child from './child.vue';\nconst count = ref(0);\n</script>\n" +
+                        "<template><VBox><Child v-model=\"count\" /><Button v-model=\"count\" /><Slider v-model.trim=\"count\" /></VBox></template>\n");
+                    var wrongCheck = await Run(["check", wrong], dir);
+                    Require(wrongCheck.Code == 1, "应为失败");
+                    Require(wrongCheck.Stderr.Contains("没有 prop \"modelValue\""), wrongCheck.Stderr);
+                    Require(wrongCheck.Stderr.Contains("<Button> 不支持 v-model"), wrongCheck.Stderr);
+                    Require(wrongCheck.Stderr.Contains("暂不支持 v-model 修饰符"), wrongCheck.Stderr);
+
+                    var badTarget = WriteFile(dir, "bad_target.vue",
+                        "<script setup lang=\"ts\">\nimport { ref } from 'yuri-ui';\nconst state = ref({ count: 1 });\n</script>\n" +
+                        "<template><Slider v-model=\"state.count\" /></template>\n");
+                    var badTargetCheck = await Run(["check", badTarget], dir);
+                    Require(badTargetCheck.Code == 1, "字段目标应报错");
+                    Require(badTargetCheck.Stderr.Contains("v-model 目标必须是可写的 ref 变量"), badTargetCheck.Stderr);
+
+                    var conflict = WriteFile(dir, "conflict.vue",
+                        "<script setup lang=\"ts\">\nimport { ref } from 'yuri-ui';\nconst level = ref(0);\n</script>\n" +
+                        "<template><Slider v-model=\"level\" :value=\"level\" /></template>\n");
+                    var conflictCheck = await Run(["check", conflict], dir);
+                    Require(conflictCheck.Code == 1, "重复绑定应报错");
+                    Require(conflictCheck.Stderr.Contains("重复绑定"), conflictCheck.Stderr);
                 }
                 finally { Cleanup(dir); }
             });
