@@ -662,6 +662,39 @@ public static class Program
                     Require(cpp.Split("dsl::Border()").Length == 3 && cpp.Split("dsl::VBox()").Length == 3, cpp);
                 } finally { Cleanup(dir); }
             });
+            await Test("只合并相邻且互斥的等值分支，保留重复条件与 else", async () =>
+            {
+                var dir = TempDir();
+                try {
+                    WriteFile(dir, "app.vue", """
+                        <script setup lang="ts">
+                        import { ref } from 'yuri-ui'
+                        const page = ref(0)
+                        const tab = ref('x')
+                        </script>
+                        <template>
+                          <VBox>
+                            <Label v-if="page === 0">零</Label>
+                            <Label v-if="1 === page">一</Label>
+                            <Label v-if="tab === 'x'">X</Label>
+                            <Label v-if="tab === 'y'">Y</Label>
+                            <Label v-if="page === 2">二</Label>
+                            <Label v-if="page === 2">同时显示</Label>
+                            <Label v-if="page === 3">三</Label>
+                            <Label v-else>其他</Label>
+                            <Label v-if="page === 4">四</Label>
+                            <Label>隔开</Label>
+                            <Label v-if="page === 5">五</Label>
+                          </VBox>
+                        </template>
+                        """);
+                    var r = await Run(["build", "app.vue", "--out", "gen"], dir);
+                    Require(r.Code == 0, r.Stderr);
+                    var cpp = File.ReadAllText(Path.Combine(dir, "gen", "app.cppm"));
+                    Require(cpp.Split("dsl::Switch(").Length == 3 && cpp.Split("dsl::Case(").Length == 5, cpp);
+                    Require(cpp.Split("dsl::When(").Length == 6 && cpp.Contains(".otherwise("), cpp);
+                } finally { Cleanup(dir); }
+            });
             await Test("静态标签盒样式、同级动态颜色与双向滚动保留到 IR 和 C++", async () =>
             {
                 var dir = TempDir();

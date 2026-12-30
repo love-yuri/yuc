@@ -1955,7 +1955,7 @@ public static class CppGenerator {
                 }
             }
 
-            var children = node.Children.Select(child => EmitNode(child, ctx)).ToList();
+            var children = EmitChildren(node.Children, ctx);
             string boxCtor = direction == "row" ? "yuri::ui::dsl::HBox()" : "yuri::ui::dsl::VBox()";
 
             if (useBorder) {
@@ -2499,6 +2499,58 @@ public static class CppGenerator {
             return lines;
         }
 
+        // 只合并相邻、无 else、直接比较同一个响应式值与不同字面量的独立 v-if。
+        private (string Source, string Key, IrNode Child)? SwitchCase(IrNode node, GenCtx ctx)
+        {
+            if (node.Branch is not { Otherwise: null, Cases: [var branch] } ||
+                branch.Test is not BinaryExpr { Op: "==" } test) {
+                return null;
+            }
+
+            var (source, key) = test.Left is LiteralExpr
+                ? (test.Right, test.Left)
+                : (test.Left, test.Right);
+            if (source is not (RefExpr or PropRefExpr) ||
+                key is not LiteralExpr { Value: double or string or bool } literal ||
+                source.Type.Kind != key.Type.Kind) {
+                return null;
+            }
+
+            return (EmitTpl(source, ctx).Code, CppRawLiteral(literal.Value), branch.Node);
+        }
+
+        private List<string> EmitChildren(List<IrNode> nodes, GenCtx ctx)
+        {
+            var children = new List<string>();
+            for (int i = 0; i < nodes.Count;) {
+                if (SwitchCase(nodes[i], ctx) is not { } first) {
+                    children.Add(EmitNode(nodes[i++], ctx));
+                    continue;
+                }
+
+                var cases = new List<(string Key, IrNode Child)> { (first.Key, first.Child) };
+                int begin = i++;
+                while (i < nodes.Count && SwitchCase(nodes[i], ctx) is { } next && next.Source == first.Source) {
+                    cases.Add((next.Key, next.Child));
+                    i++;
+                }
+
+                // 重复条件允许同时挂载多项，不能交给只显示一个分支的 Switch。
+                if (cases.Count == 1 || cases.DistinctBy(c => c.Key).Count() != cases.Count) {
+                    for (int j = begin; j < i; j++) {
+                        children.Add(EmitNode(nodes[j], ctx));
+                    }
+                    continue;
+                }
+
+                var bodies = cases.Select(c =>
+                    $"yuri::ui::dsl::Case({c.Key},\n{IndentAll(EmitNode(c.Child, ctx), 1)}\n)").ToList();
+                children.Add(FormatBuilder($"yuri::ui::dsl::Switch({first.Source})", ["flex(0.0f)"], bodies));
+            }
+
+            return children;
+        }
+
         private string EmitBranch(IrNode node, GenCtx ctx)
         {
             var branch = node.Branch!;
@@ -2507,16 +2559,18 @@ public static class CppGenerator {
                 var c = branch.Cases[i];
                 string cond = BoolExpression(c.Test, ctx);
                 string body = EmitNode(c.Node, ctx);
-                var expr = $"yuri::ui::dsl::When({cond}).then({body})";
+                var lines = new List<string> { $"yuri::ui::dsl::When({cond})" };
+                AddChainPart(lines, 1, CallWithArg("then", body));
                 if (inner is not null) {
-                    expr += $".otherwise({inner})";
+                    AddChainPart(lines, 1, CallWithArg("otherwise", inner));
                 }
 
-                inner = expr;
+                inner = string.Join("\n", lines);
             }
 
-            string result = inner ?? "yuri::ui::dsl::VBox()";
-            return $"{result}.flex(0.0f)";
+            var resultLines = new List<string> { inner ?? "yuri::ui::dsl::VBox()" };
+            AddChainPart(resultLines, 1, "flex(0.0f)");
+            return string.Join("\n", resultLines);
         }
 
         private string EmitList(IrNode node, GenCtx ctx)
