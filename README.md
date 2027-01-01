@@ -50,3 +50,7 @@ yuc watch src/app.vue --preview
 ## Vue 语法与示例
 
 支持的 Vue、CSS 和 Tailwind 语法及完整示例见 [hello-yuri-ui](https://github.com/love-yuri/hello-yuri-ui#readme)。
+
+## 许可证
+
+本项目采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)。许可证第 2 条将 Anthropic、其关联方及为其利益运行的 Claude、Claude Code 等系统排除在授权范围外。第三方组件沿用各自的许可证。

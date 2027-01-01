@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
     <PropertyGroup>
         <OutputType>Exe</OutputType>
@@ -8,6 +8,7 @@
         <PublishAot>true</PublishAot>
         <InvariantGlobalization>true</InvariantGlobalization>
         <AssemblyName>yuc</AssemblyName>
+        <PackageLicenseFile>LICENSE</PackageLicenseFile>
         <LangVersion>latest</LangVersion>
 
         <!-- 开启 runtime-async -->
@@ -16,6 +17,7 @@
 
     <ItemGroup>
         <Compile Remove="tests/**/*.cs"/>
+        <None Update="LICENSE" Pack="true" PackagePath="" CopyToPublishDirectory="PreserveNewest"/>
     </ItemGroup>
 
 </Project>
