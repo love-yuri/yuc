@@ -20,6 +20,7 @@ public sealed class CssRule {
     public string State = "normal";
     public string Pseudo = "";
     public bool ReducedMotion;
+    public bool? DarkScheme;
 }
 
 public sealed class KeyframeBlock {
@@ -549,7 +550,7 @@ public static class Styles {
             }
         }
 
-        void ParseRules(int rangeStart, int rangeEnd, bool reduced)
+        void ParseRules(int rangeStart, int rangeEnd, bool reduced, bool? dark = null)
         {
             var i = rangeStart;
             while (i < rangeEnd) {
@@ -575,19 +576,24 @@ public static class Styles {
                 if (header.StartsWith('@')) {
                     if (header.StartsWith("@media", StringComparison.OrdinalIgnoreCase)) {
                         string lower = header.ToLowerInvariant();
-                        if (lower.Contains("prefers-reduced-motion") && lower.Contains("reduce")) {
+                        var scheme = Regex.Match(lower, @"^@media\s*\(\s*prefers-color-scheme\s*:\s*(dark|light)\s*\)$");
+                        if (!reduced && dark is null && scheme.Success) {
+                            ParseRules(brace + 1, close, false, scheme.Groups[1].Value == "dark");
+                        } else if (dark is null && Regex.IsMatch(lower, @"^@media\s*\(\s*prefers-reduced-motion\s*:\s*reduce\s*\)$")) {
                             ParseRules(brace + 1, close, true);
                         } else {
                             Report(
                                 startOffset + i,
                                 startOffset + brace,
                                 $"暂不支持 CSS at-rule \"{header}\"",
-                                "仅支持 @keyframes 和 @media (prefers-reduced-motion: reduce)"
+                                "支持 @keyframes、prefers-reduced-motion 和 prefers-color-scheme 媒体查询"
                             );
                         }
                     } else if (header.StartsWith("@keyframes", StringComparison.OrdinalIgnoreCase)) {
                         string name = header["@keyframes".Length..].Trim();
-                        if (name.Length == 0) {
+                        if (dark is not null) {
+                            Report(startOffset + i, startOffset + brace, "主题媒体查询内只支持普通类的颜色声明");
+                        } else if (name.Length == 0) {
                             Report(startOffset + i, startOffset + brace, "@keyframes 需要动画名称");
                         } else {
                             ParseKeyframes(name, brace + 1, close);
@@ -597,7 +603,7 @@ public static class Styles {
                             startOffset + i,
                             startOffset + brace,
                             $"暂不支持 CSS at-rule \"{header}\"",
-                            "仅支持 @keyframes 和 @media (prefers-reduced-motion: reduce)"
+                            "支持 @keyframes、prefers-reduced-motion 和 prefers-color-scheme 媒体查询"
                         );
                     }
 
@@ -624,8 +630,15 @@ public static class Styles {
                         break;
                     }
 
+                    if (dark is not null && (match.Groups[2].Success || match.Groups[3].Success ||
+                        declarations.Any(d => d.Property is not ("background-color" or "background" or "color")))) {
+                        Report(startOffset + ruleStart, startOffset + close,
+                            "主题媒体查询内支持普通类的 color、background 和 background-color");
+                        break;
+                    }
                     sheet.Rules.Add(new CssRule {
                         ClassName = match.Groups[1].Value,
+                        DarkScheme = dark,
                         State = match.Groups[2].Success ? match.Groups[2].Value : "normal",
                         Pseudo = match.Groups[3].Success ? match.Groups[3].Value : "",
                         ReducedMotion = reduced,
@@ -2065,8 +2078,31 @@ public static class Styles {
             }
         }
 
+        // 颜色媒体查询和 dark: 复用动态样式的层叠、条件组合和订阅路径。
+        var variants = new List<(string Key, Expr When)>();
+        void AddScheme(string cls, string key, bool dark)
+        {
+            Expr when = new DarkSchemeExpr { Type = TsType.Boolean() };
+            if (!dark) when = new UnaryExpr { Op = "!", Arg = when, Type = TsType.Boolean() };
+            if (staticClasses.Contains(cls)) {
+                variants.Add((key, when));
+                return;
+            }
+            foreach (var dyn in dynamicClasses.Where(d => d.Key == cls)) {
+                variants.Add((key, new BinaryExpr {
+                    Left = dyn.When, Op = "&&", Right = when, Type = TsType.Boolean()
+                }));
+            }
+        }
+
         foreach (string cls in allClasses) {
-            var tw = ResolveTailwindClass(cls, meta);
+            bool dark = cls.StartsWith("dark:", StringComparison.Ordinal);
+            var tw = ResolveTailwindClass(dark ? cls[5..] : cls, meta);
+            if (dark && tw is not null) {
+                if (tw.Keys.Any(k => k is not ("background" or "color"))) continue;
+                known.TryAdd(cls, new());
+                AddScheme(cls, "$" + cls, true);
+            }
             if (tw is null) {
                 continue;
             }
@@ -2084,7 +2120,7 @@ public static class Styles {
                     continue;
                 }
 
-                AddDecl(cls, key, value, priority, mask);
+                AddDecl(dark ? "$" + cls : cls, key, value, dark ? priority + 1 : priority, mask);
             }
         }
 
@@ -2098,6 +2134,13 @@ public static class Styles {
                 continue;
             }
 
+            string target = rule.ClassName;
+            if (rule.DarkScheme is { } dark) {
+                if (!allSeen.Contains(rule.ClassName)) continue;
+                target = $"$scheme{index}";
+                known.TryAdd(target, new());
+                AddScheme(rule.ClassName, target, dark);
+            }
             foreach (var decl in rule.Declarations) {
                 var patch = DeclarationToStyle(decl.Property, decl.Value, meta);
                 if (patch is null) {
@@ -2110,7 +2153,7 @@ public static class Styles {
                     }
 
                     AddDecl(
-                        rule.ClassName,
+                        target,
                         key,
                         value,
                         10000 + index * 10,
@@ -2166,7 +2209,7 @@ public static class Styles {
         }
 
         var dynamic = new Dictionary<string, List<DynamicStyleRule>>();
-        foreach (var dyn in dynamicClasses) {
+        foreach (var dyn in dynamicClasses.Concat(variants)) {
             if (!known.TryGetValue(dyn.Key, out var map)) {
                 MarkUnknown(dyn.Key);
                 continue;
@@ -2286,7 +2329,7 @@ public static class Styles {
     {
         var classSet = new HashSet<string>(staticClasses, StringComparer.Ordinal);
         foreach (var rule in scopedRules) {
-            if (!classSet.Contains(rule.ClassName)) {
+            if (rule.DarkScheme is not null || !classSet.Contains(rule.ClassName)) {
                 continue;
             }
 

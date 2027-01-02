@@ -89,6 +89,36 @@ yuc create demo
 
 支持的 Vue、CSS 和 Tailwind 语法及完整示例见 [hello-yuri-ui](https://github.com/love-yuri/hello-yuri-ui#readme)。
 
+### 外部样式与应用主题
+
+样式仍按组件隔离。脚本中的 CSS 导入先展开，之后按源文件顺序处理 `<style scoped>`。共享文件也可以在开头用 `@import "./motion.css";` 或 `@import url("./motion.css");` 组合。路径相对当前文件解析。请使用 UTF-8 编码和相对路径，`src` 样式块内不要再写声明。
+
+```vue
+<script setup lang="ts">
+import './shared.css'
+</script>
+
+<template>
+  <Layers>
+    <VBox class="bg-[#faf5f8] dark:bg-[#211c2f]" />
+    <Label class="title">最近播放</Label>
+  </Layers>
+</template>
+
+<style scoped src="./title.css" />
+```
+
+```css
+/* title.css */
+.title { color: #482037; font-size: 20px; }
+@media (prefers-color-scheme: dark) {
+  .title { color: #ffa990; }
+}
+```
+
+- `@media (prefers-color-scheme: light)` 和 `dark` 读取 `ui::theme::set_theme` 设置的当前主题。用 `light_theme()`、`dark_theme()` 构造，定制主题也可以显式指定 `Theme::dark`。媒体查询内支持单类选择器的 `color`、`background` 和 `background-color` 颜色声明。Tailwind 的 `dark:text-*`、`dark:bg-*` 支持颜色值。
+- 编译时会记录间接导入的 CSS 文件。`yuc build`、`watch` 和 CMake 增量构建能追踪它们，运行时无需解析 CSS。导入环会定位到发生循环的文件。
+
 ## 许可证
 
 本项目采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)。许可证第 2 条将 Anthropic、其关联方及为其利益运行的 Claude、Claude Code 等系统排除在授权范围外。第三方组件沿用各自的许可证。

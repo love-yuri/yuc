@@ -528,6 +528,46 @@ public static class Program
                 }
                 finally { Cleanup(app); }
             });
+            await Test("主题媒体查询与 dark: 颜色工具类共用原生响应式表达式", async () =>
+            {
+                var app = TempDir();
+                try
+                {
+                    WriteFile(app, "src/palette.css", """
+                        .active { color: #451122; }
+                        @media (prefers-color-scheme: dark) { .active { color: #ffaacc; } }
+                        @media (prefers-color-scheme: light) { .panel { background-color: #ffffff; } }
+                        """);
+                    WriteFile(app, "src/app.vue", """
+                        <script setup lang="ts">
+                        import './palette.css'
+                        import { ref } from 'yuri-ui'
+                        const chosen = ref(false)
+                        </script>
+                        <template>
+                          <VBox class="panel">
+                            <Label :class="{ active: chosen }">标签</Label>
+                            <Label class="text-[#111111] dark:text-[#ffffff]">标题</Label>
+                            <VBox class="bg-[#ffffff] dark:bg-[#333333]" />
+                          </VBox>
+                        </template>
+                        """);
+                    var result = await Run(["build", "src/app.vue", "--root", "src"], app);
+                    Require(result.Code == 0, result.Stderr);
+                    var code = File.ReadAllText(Path.Combine(app, "generated", "cppm", "app.cppm"));
+                    Require(code.Split("dark_scheme()").Length == 5 && code.Contains("chosen") &&
+                            code.Contains("0xffffaacc", StringComparison.OrdinalIgnoreCase), code);
+                    var invalid = WriteFile(app, "src/invalid.vue", """
+                        <template><VBox class="panel" /></template>
+                        <style scoped>
+                        @media (prefers-color-scheme: dark) { .panel { flex: 1; } }
+                        </style>
+                        """);
+                    var bad = await Run(["check", invalid], app);
+                    Require(bad.Code != 0 && bad.Stderr.Contains("主题媒体查询"), bad.Stderr);
+                }
+                finally { Cleanup(app); }
+            });
             await Test("build 使用真实模块名与命名空间，只重建引用已变更签名的视图", async () =>
             {
                 var app = TempDir();

@@ -126,6 +126,10 @@ public sealed class PropRefExpr : Expr {
     public override string K => "propRef";
 }
 
+public sealed class DarkSchemeExpr : Expr {
+    public override string K => "darkScheme";
+}
+
 public sealed class AppStateExpr : Expr {
     public string Module = "";
     public string Name = "";

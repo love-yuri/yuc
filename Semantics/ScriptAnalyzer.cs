@@ -6,6 +6,7 @@ namespace Yuc.Semantics;
 public sealed class ScriptOutput {
     public Dictionary<string, (string Module, string ExportName, MetadataModuleExport Info)> AppImports = new();
     public List<string> TextFiles = new();
+    public List<(string Path, SourceLoc Loc)> CssImports = new();
     public string? EmitAlias;
     public List<EmitDecl> Emits = new();
     public List<FunctionDecl> Functions = new();
@@ -294,6 +295,9 @@ public sealed class ScriptAnalyzer {
         }
 
         if (statement.Bare) {
+            if (statement.Module.EndsWith(".css", StringComparison.OrdinalIgnoreCase)) {
+                Output.CssImports.Add((statement.Module, _fullSource.Loc(start, end)));
+            }
             return;
         }
 

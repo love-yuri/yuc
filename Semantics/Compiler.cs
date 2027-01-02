@@ -254,8 +254,71 @@ public sealed class Compiler {
             return null;
         }
 
+        var analyzer = new ScriptAnalyzer(
+            _meta,
+            absFile,
+            sourceMap,
+            descriptor.ScriptSetup?.ContentStart ?? 0,
+            _diags,
+            (specifier, loc) => ResolveComponentImport(absFile, specifier, loc),
+            _options.Shorthand
+        );
+
+        analyzer.Analyze(descriptor.ScriptSetup?.Content ?? "");
+
         var scopedRules = new List<CssRule>();
         var scopedKeyframes = new Dictionary<string, List<KeyframeBlock>>();
+        var paths = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var loadingCss = new HashSet<string>(paths);
+        var cssFiles = new HashSet<string>(paths);
+
+        // 样式导入只在当前组件内生效，编译期展开，运行时不需要加载 CSS 文件。
+        void IncludeStyle(string specifier, SourceLoc loc)
+        {
+            if (string.IsNullOrWhiteSpace(specifier) || !specifier.EndsWith(".css", StringComparison.OrdinalIgnoreCase) ||
+                Path.IsPathRooted(specifier) || specifier.Contains(':')) {
+                _diags.Add(loc, "样式导入需要相对路径和 .css 扩展名", "例如 ./theme.css", "INVALID_CSS_IMPORT");
+                return;
+            }
+            try {
+                string path = Path.GetFullPath(specifier, Path.GetDirectoryName(loc.File)!);
+                if (!loadingCss.Add(path)) {
+                    _diags.Add(loc, $"CSS 循环导入：{specifier}", "移除循环的 @import", "CSS_IMPORT_CYCLE");
+                    return;
+                }
+                try {
+                    if (cssFiles.Add(path)) analyzer.Output.TextFiles.Add(path);
+                    string text = File.ReadAllText(path, new System.Text.UTF8Encoding(false, true));
+                    ParseStyle(text, 0, new SourceMap(path, text));
+                } finally {
+                    loadingCss.Remove(path);
+                }
+            } catch (Exception e) when (e is IOException or ArgumentException or UnauthorizedAccessException or NotSupportedException) {
+                _diags.Add(loc, $"无法读取样式文件 {specifier}：{e.Message}", "检查文件路径和编码", "CSS_IMPORT_FAILED");
+            }
+        }
+
+        void ParseStyle(string text, int offset, SourceMap map)
+        {
+            // 跳过开头的注释及空白后逐个解析 @import，保留原始偏移用于错误定位。
+            var imports = new Regex("""\G(?:\s+|/\*[\s\S]*?\*/|@import\s+(?:url\(\s*)?(["'])([^"']+)\1\s*\)?\s*;)""",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+            int pos = 0;
+            for (var match = imports.Match(text); match.Success; match = match.NextMatch()) {
+                if (match.Groups[2].Success) {
+                    IncludeStyle(match.Groups[2].Value, map.Loc(offset + match.Index, offset + match.Index + match.Length));
+                }
+                pos = match.Index + match.Length;
+            }
+            var sheet = Styles.ParseScopedCss(text[pos..], offset + pos, map, _meta, _diags);
+            foreach (var rule in sheet.Rules) {
+                rule.Order = scopedRules.Count;
+                scopedRules.Add(rule);
+            }
+            foreach (var (name, frames) in sheet.Keyframes) scopedKeyframes[name] = frames;
+        }
+
+        foreach (var (path, loc) in analyzer.Output.CssImports) IncludeStyle(path, loc);
         foreach (var style in descriptor.Styles) {
             if (!style.Scoped) {
                 ReportAtOffsets(
@@ -276,31 +339,15 @@ public sealed class Compiler {
                 );
             }
 
-            var sheet = Styles.ParseScopedCss(
-                style.Content,
-                style.ContentStart,
-                sourceMap,
-                _meta,
-                _diags
-            );
-
-            scopedRules.AddRange(sheet.Rules);
-            foreach ((string name, List<KeyframeBlock> frames) in sheet.Keyframes) {
-                scopedKeyframes[name] = frames;
+            if (style.Attrs.TryGetValue("src", out string? src)) {
+                if (!string.IsNullOrWhiteSpace(style.Content)) {
+                    ReportAtOffsets(style.ContentStart, style.ContentEnd, "带 src 的样式块不允许同时书写内联样式", "拆成两个 style 块");
+                }
+                IncludeStyle(src ?? "", sourceMap.Loc(style.BlockStart, style.BlockEnd));
+            } else {
+                ParseStyle(style.Content, style.ContentStart, sourceMap);
             }
         }
-
-        var analyzer = new ScriptAnalyzer(
-            _meta,
-            absFile,
-            sourceMap,
-            descriptor.ScriptSetup?.ContentStart ?? 0,
-            _diags,
-            (specifier, loc) => ResolveComponentImport(absFile, specifier, loc),
-            _options.Shorthand
-        );
-
-        analyzer.Analyze(descriptor.ScriptSetup?.Content ?? "");
 
         foreach (var state in analyzer.Output.States) {
             TypeOps.AssignStructNames(state.Type, state.Name);

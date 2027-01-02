@@ -869,6 +869,8 @@ public static class CppGenerator {
                     return $"{prefix}{StateMember(r.Name)}.get()";
                 case PropRefExpr p:
                     return $"{prefix}props_.{PropField(p.Name)}.get()";
+                case DarkSchemeExpr:
+                    return "yuri::ui::views::dark_scheme().get()";
                 case AppStateExpr app:
                     return $"{AppNamespace(app.Module)}::{AppStateAccessor(app.Module, app.Name)}().get()";
                 case LocalExpr local:
@@ -1041,6 +1043,8 @@ public static class CppGenerator {
                     return new TplResult { Code = $"{prefix}{StateMember(r.Name)}.expression()", Reactive = true };
                 case PropRefExpr p:
                     return new TplResult { Code = $"{prefix}props_.{PropField(p.Name)}", Reactive = true };
+                case DarkSchemeExpr:
+                    return new TplResult { Code = "yuri::ui::views::dark_scheme()", Reactive = true };
                 case AppStateExpr app:
                     return new TplResult {
                         Code = $"{AppNamespace(app.Module)}::{AppStateAccessor(app.Module, app.Name)}().expression()",
@@ -1149,11 +1153,11 @@ public static class CppGenerator {
 
         private static string FormatRuleValue(string type, object? value)
         {
-            if (type == "yuri::graphics::Color") {
+            if (type is "yuri::graphics::Color" or "std::optional<yuri::graphics::Color>") {
                 return CppColor(ToUInt(value));
             }
 
-            if (type == "float") {
+            if (type is "float" or "std::optional<float>") {
                 return FormatFloat(ToDouble(value));
             }
 
@@ -2120,26 +2124,6 @@ public static class CppGenerator {
             var style = node.Style;
             node.Attrs.TryGetValue("role", out var roleAttr);
             string role = roleAttr?.HasStatic == true ? StringValue(roleAttr.Static) : "Body";
-            string themeColor = role is "Display" or "Title" or "Heading1" or "Heading2"
-                or "Heading3" or "Heading4" or "Heading5" or "Heading6"
-                ? "yuri::ui::theme::theme().colors.text_title"
-                : role == "Caption"
-                    ? "yuri::ui::theme::theme().colors.text_muted"
-                    : "yuri::ui::theme::theme().colors.text_body";
-
-            string themeSize = role switch {
-                "Display" => "yuri::ui::theme::theme().metrics.font_display",
-                "Title" => "yuri::ui::theme::theme().metrics.font_title",
-                "Caption" => "yuri::ui::theme::theme().metrics.font_caption",
-                "Heading1" => "yuri::ui::theme::theme().metrics.font_heading_1",
-                "Heading2" => "yuri::ui::theme::theme().metrics.font_heading_2",
-                "Heading3" => "yuri::ui::theme::theme().metrics.font_heading_3",
-                "Heading4" => "yuri::ui::theme::theme().metrics.font_heading_4",
-                "Heading5" => "yuri::ui::theme::theme().metrics.font_heading_5",
-                "Heading6" => "yuri::ui::theme::theme().metrics.font_heading_6",
-                _ => "yuri::ui::theme::theme().metrics.font_body"
-            };
-
             node.Attrs.TryGetValue("color", out var colorAttr);
             if (colorAttr?.HasStatic == true) {
                 uint? color = Styles.ParseColor(StringValue(colorAttr.Static));
@@ -2147,8 +2131,9 @@ public static class CppGenerator {
                     parts.Add($"color({CppColor(color.Value)})");
                 }
             } else if (style.Dynamic.TryGetValue("color", out var colorRules) && colorRules.Count > 0) {
-                string baseColor = style.Base.Color.HasValue ? CppColor(style.Base.Color.Value) : themeColor;
-                parts.Add($"color({DynamicValueCode("yuri::graphics::Color", baseColor, colorRules, ctx)})");
+                // 空规则回到当前角色令牌，不能在挂载时把某个主题的颜色写死。
+                string baseColor = style.Base.Color.HasValue ? CppColor(style.Base.Color.Value) : "std::nullopt";
+                parts.Add($"color({DynamicValueCode("std::optional<yuri::graphics::Color>", baseColor, colorRules, ctx)})");
             } else if (style.Base.Color.HasValue) {
                 parts.Add($"color({CppColor(style.Base.Color.Value)})");
             }
@@ -2164,8 +2149,8 @@ public static class CppGenerator {
                     parts.Add($"size(static_cast<float>({tpl.Code}))");
                 }
             } else if (style.Dynamic.TryGetValue("fontSize", out var fontSizeRules) && fontSizeRules.Count > 0) {
-                string baseSize = style.Base.FontSize.HasValue ? FormatFloat(style.Base.FontSize.Value) : themeSize;
-                parts.Add($"size({DynamicValueCode("float", baseSize, fontSizeRules, ctx)})");
+                string baseSize = style.Base.FontSize.HasValue ? FormatFloat(style.Base.FontSize.Value) : "std::nullopt";
+                parts.Add($"size({DynamicValueCode("std::optional<float>", baseSize, fontSizeRules, ctx)})");
             } else if (style.Base.FontSize.HasValue) {
                 parts.Add($"size({FormatFloat(style.Base.FontSize.Value)})");
             }

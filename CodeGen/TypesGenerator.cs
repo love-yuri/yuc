@@ -74,7 +74,7 @@ public static class TypesGenerator {
 
         Write("yuri-ui.d.ts", BuildYuriUiDeclaration(meta));
         // 通配模块声明必须位于没有顶层导出的声明文件中。
-        Write("raw.d.ts", Header + "\ndeclare module '*?raw' {\n  const source: string\n  export default source\n}\n");
+        Write("raw.d.ts", Header + "\ndeclare module '*.css' {}\ndeclare module '*?raw' {\n  const source: string\n  export default source\n}\n");
         var webTypes = IrJson.ToPretty(BuildWebTypes(meta)).ReplaceLineEndings("\n");
         WriteTo(webTypesPath ?? Path.Combine(outDir, "web-types.json"), webTypes);
         return written;
