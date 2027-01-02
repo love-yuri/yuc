@@ -1161,6 +1161,10 @@ public static class CppGenerator {
                 return FormatFloat(ToDouble(value));
             }
 
+            if (type == "yuri::ui::style::Transform") {
+                return CppTransform(value as TransformValue ?? new TransformValue());
+            }
+
             if (type == "yuri::ui::layout::Insets") {
                 double[] arr = value as double[] ?? [0, 0, 0, 0];
                 return
@@ -1195,7 +1199,7 @@ public static class CppGenerator {
             }
 
             if (b.Gradient is not null || b.Transform is not null || b.Brightness.HasValue ||
-                b.Opacity.HasValue) {
+                b.Opacity.HasValue || style.Dynamic.Keys.Any(key => key is "transform" or "opacity" or "brightness")) {
                 return true;
             }
 
@@ -1540,16 +1544,17 @@ public static class CppGenerator {
                     "auto &box = static_cast<yuri::ui::style::StyleBox &>(widget);",
                     $"auto expression = {expression};",
                     "return expression.bind([&box](const auto &value) {",
-                    "  auto spec = box.style();",
-                    $"  spec.{setter}(value);",
-                    "  box.set_style(spec);",
+                    $"  box.{setter}(value);",
                     "});");
                 parts.Add($"bind({Lambda("yuri::ui::Widget &widget", body)})");
             }
 
-            Bind("background", "yuri::graphics::Color", style.Base.Background, "normal().background");
-            Bind("radius", "float", style.Base.Radius, "normal().radius");
-            Bind("padding", "yuri::ui::layout::Insets", style.Base.Padding, "padding");
+            Bind("background", "yuri::graphics::Color", style.Base.Background, "set_normal_background");
+            Bind("radius", "float", style.Base.Radius, "set_normal_radius");
+            Bind("padding", "yuri::ui::layout::Insets", style.Base.Padding, "set_content_padding");
+            Bind("transform", "yuri::ui::style::Transform", style.Base.Transform, "set_normal_transform");
+            Bind("opacity", "float", style.Base.Opacity ?? 1, "set_normal_opacity");
+            Bind("brightness", "float", style.Base.Brightness ?? 1, "set_normal_brightness");
         }
 
         private string EmitNode(IrNode node, GenCtx ctx)
@@ -1567,9 +1572,7 @@ public static class CppGenerator {
                 string styleExpr = BuildStyleExpr(node);
                 var wrapperParts = new List<string>();
                 AppendCommonAttrs(wrapperParts, node, ctx);
-                if (node.Kind is "label" or "container") {
-                    AppendStyleBindings(wrapperParts, node.Style, ctx);
-                }
+                AppendStyleBindings(wrapperParts, node.Style, ctx);
                 if (node.Style.Base.Display == "inline-flex" && !node.Attrs.ContainsKey("width")) {
                     wrapperParts.Add("halignment(yuri::ui::layout::HorizontalAlignment::Left)");
                     wrapperParts.Add("valignment(yuri::ui::layout::VerticalAlignment::Top)");

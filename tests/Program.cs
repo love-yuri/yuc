@@ -133,6 +133,35 @@ public static class Program
                     }
                 } finally { Cleanup(dir); }
             });
+            await Test("动态类变换和透明度编译为增量更新，保留过渡", async () =>
+            {
+                var dir = TempDir();
+                try {
+                    WriteFile(dir, "app.vue", """
+                        <script setup lang="ts">
+                        import { ref } from 'yuri-ui'
+                        const selected = ref(false)
+                        </script>
+                        <template>
+                          <VBox>
+                            <VBox class="tab" :class="{ moved: selected }"/>
+                            <VBox :class="{ pending: selected }"/>
+                          </VBox>
+                        </template>
+                        <style scoped>
+                        .tab { transition: transform 180ms ease-out; }
+                        .moved { transform: translateX(96px); }
+                        .pending { opacity: 0.55; }
+                        </style>
+                        """);
+                    var result = await Run(["build", "app.vue", "--out", "gen"], dir);
+                    Require(result.Code == 0, result.Stderr);
+                    var cpp = File.ReadAllText(Path.Combine(dir, "gen", "app.cppm"));
+                    Require(cpp.Contains("box.set_normal_transform(value)") && cpp.Contains(".translate_x = 96.0f") &&
+                            cpp.Contains("box.set_normal_opacity(value)") && cpp.Contains("style.transitions.transform") &&
+                            !cpp.Contains("box.set_style(spec)"), cpp);
+                } finally { Cleanup(dir); }
+            });
             await Test("示例组件通过检查", async () =>
             {
                 var r = await Run(["check", "examples/app.vue", "examples/counter.vue", "examples/example.vue", "examples/song_item.vue",
@@ -861,7 +890,7 @@ public static class Program
                     var r = await Run(["build", "app.vue", "--out", "gen"], dir);
                     Require(r.Code == 0, r.Stderr);
                     var cpp = File.ReadAllText(Path.Combine(dir, "gen", "app.cppm"));
-                    Require(cpp.Split("style_wrap(").Length == 4 && cpp.Contains("style.padding(") && cpp.Contains("spec.normal().background(value)"), cpp);
+                    Require(cpp.Split("style_wrap(").Length == 4 && cpp.Contains("style.padding(") && cpp.Contains("box.set_normal_background(value)"), cpp);
                     Require(cpp.Contains("ScrollAxes::Both") && cpp.Contains("ScrollAxes::Horizontal"), cpp);
                     Require(cpp.Split("dsl::ScrollArea()").Length == 4 && cpp.Contains(".reset_key("), cpp);
                     var ir = await Run(["ir", "app.vue", "--out", "page.json"], dir);
