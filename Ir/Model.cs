@@ -570,6 +570,12 @@ public sealed class ComponentPropBinding {
     public TsType Type = TsType.Any();
 }
 
+// 分隔线的标题与操作均为空。菜单不是布局子节点。
+public sealed record ContextMenuEntry(TextContent? Label, Expr? Click);
+
+// 锚定浮层不参与父容器测量，首次打开时才实例化内容。
+public sealed record PopupBinding(RefTarget Target, Expr Open, string Placement, double Gap, IrNode Content);
+
 public sealed class IrNode {
     public Dictionary<string, AttrBinding> Attrs = new();
     public BranchData? Branch;
@@ -577,6 +583,8 @@ public sealed class IrNode {
     public ComponentRefInfo? Component;
     public Dictionary<string, Expr>? ComponentEvents;
     public Dictionary<string, ComponentPropBinding>? ComponentProps;
+    public List<ContextMenuEntry>? ContextMenu;
+    public PopupBinding? Popup;
     public string? Direction;
     public Dictionary<string, Expr> Events = new();
     public int Id;

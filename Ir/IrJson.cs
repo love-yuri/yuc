@@ -463,6 +463,30 @@ public static class IrJson {
         }
 
         obj["events"] = events;
+        if (node.Popup is { } popup) {
+            obj["popup"] = new JsonObject {
+                ["target"] = SerializeRefTarget(popup.Target),
+                ["placement"] = popup.Placement,
+                ["gap"] = NumberNode(popup.Gap),
+                ["content"] = SerializeNode(popup.Content)
+            };
+        }
+
+        if (node.ContextMenu is { } menu) {
+            var entries = new JsonArray();
+            foreach (var entry in menu) {
+                var item = new JsonObject();
+                if (entry.Label is null) {
+                    item["separator"] = true;
+                } else {
+                    if (entry.Label.Expr is { } expr) item["expr"] = SerializeExpr(expr);
+                    else item["staticText"] = entry.Label.StaticText;
+                    item["click"] = SerializeExpr(entry.Click!);
+                }
+                AddNode(entries, item);
+            }
+            obj["contextMenu"] = entries;
+        }
         obj["children"] = new JsonArray(node.Children.Select(c => (JsonNode?)SerializeNode(c)).ToArray());
         if (node.Text is not null) {
             var text = new JsonObject();

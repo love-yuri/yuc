@@ -331,6 +331,10 @@ public static class TemplateParser {
             prop.Name = "on";
             string rest = raw.Substring(1);
             ParseDirectiveArgAndModifiers(prop, rest, 1);
+        } else if (raw.StartsWith('#')) {
+            prop.IsDirective = true;
+            prop.Name = "slot";
+            ParseDirectiveArgAndModifiers(prop, raw.Substring(1), 1);
         } else if (raw.StartsWith("v-")) {
             prop.IsDirective = true;
             string rest = raw.Substring(2);

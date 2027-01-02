@@ -355,6 +355,15 @@ public sealed class TemplateCompiler {
             return null;
         }
 
+        if (elementMeta.Native?.Kind == "popup") {
+            PopupError(el, "<Popup> 必须是锚点容器的直接子项");
+            return null;
+        }
+        if (elementMeta.Native?.Kind is "menu-item" or "menu-separator") {
+            ReportMenuError(el, $"<{tag}> 只能放在容器的 <template #contextmenu> 中");
+            return null;
+        }
+
         var parsed = ParseElementProps(el, scope, elementMeta, skip);
         var statics = parsed.StaticClasses;
         var dynamic = parsed.DynamicClasses.Select(d => (d.Key, d.When)).ToList();
@@ -477,7 +486,7 @@ public sealed class TemplateCompiler {
                 else _host.Report(_host.TemplateStart + ev.Prop.Start, _host.TemplateStart + ev.Prop.End,
                     $"<{tag}> 不支持事件 @{ev.Name}", "容器支持 @click", "UNKNOWN_EVENT");
             }
-            CompileContainerChildren(el, scope, node);
+            CompileContainerChildren(el, scope, node, allowMenu: true);
             ApplyChildAlignment(node, style);
             return node;
         }
@@ -1413,11 +1422,123 @@ public sealed class TemplateCompiler {
         }
     }
 
-    private void CompileContainerChildren(TemplateElement el, Scope scope, IrNode node)
+    private void ReportMenuError(TemplateNode target, string message)
+    {
+        _host.Report(_host.TemplateStart + target.Start, _host.TemplateStart + target.End, message,
+            "在容器内使用 <template #contextmenu><MenuItem @click=\"action\">操作</MenuItem></template>",
+            "INVALID_CONTEXT_MENU");
+    }
+
+    private static bool MenuWhitespace(TemplateNode child) =>
+        child is TemplateComment || child is TemplateText t && string.IsNullOrWhiteSpace(t.Content);
+
+    private void CompileContextMenu(TemplateElement slot, Scope scope, IrNode owner)
+    {
+        if (slot.Props is not [{ Name: "slot", Arg: "contextmenu", HasValue: false, Modifiers.Count: 0 }]) {
+            ReportMenuError(slot, "只支持无参数的 #contextmenu 插槽");
+            return;
+        }
+        if (owner.ContextMenu is not null) {
+            ReportMenuError(slot, "同一容器只能声明一个 #contextmenu 插槽");
+            return;
+        }
+
+        var entries = owner.ContextMenu = new List<ContextMenuEntry>();
+        foreach (var child in slot.Children) {
+            if (MenuWhitespace(child)) continue;
+            if (child is not TemplateElement item ||
+                ResolveElementMeta(item.Tag) is not { Native.Kind: "menu-item" or "menu-separator" } meta) {
+                ReportMenuError(child, "#contextmenu 只能包含 MenuItem 和 MenuSeparator");
+                continue;
+            }
+            if (meta.Native.Kind == "menu-separator") {
+                if (item.Props.Count != 0 || !item.Children.All(MenuWhitespace) ||
+                    entries.Count == 0 || entries[^1].Label is null) {
+                    ReportMenuError(item, "空的 <MenuSeparator /> 只能用于两个菜单项之间");
+                } else {
+                    entries.Add(new ContextMenuEntry(null, null));
+                }
+                continue;
+            }
+            if (item.Props is not [{ IsDirective: true, Name: "on", Arg: "click" }]) {
+                ReportMenuError(item, "MenuItem 需要且只接受一个 @click 事件");
+                continue;
+            }
+
+            var parsed = ParseElementProps(item, scope, meta, new());
+            var label = CompileTextChildren(item, scope);
+            if (label is null) {
+                ReportMenuError(item, "菜单项缺少标题");
+            } else if (parsed.Events is [var click]) {
+                entries.Add(new ContextMenuEntry(label, click.Expr));
+            }
+        }
+        if (entries.Count == 0 && slot.Children.All(MenuWhitespace)) {
+            ReportMenuError(slot, "右键菜单至少需要一个 MenuItem");
+        } else if (entries.Count != 0 && entries[^1].Label is null) {
+            ReportMenuError(slot, "右键菜单不能以分隔线结尾");
+        }
+    }
+
+    private void PopupError(TemplateNode node, string message)
+    {
+        _host.Report(_host.TemplateStart + node.Start, _host.TemplateStart + node.End, message,
+            "在锚点容器内放置 <Popup v-model=\"open\" placement=\"top\" gap=\"8\">…</Popup>",
+            "INVALID_POPUP");
+    }
+
+    private void CompilePopup(TemplateElement element, Scope scope, IrNode owner, ElementMeta meta)
+    {
+        if (owner.Popup != null) {
+            PopupError(element, "同一容器只能声明一个 Popup");
+            return;
+        }
+        if (element.Props.Any(p => p.IsDirective ? p.Name != "model" : p.Name is not ("placement" or "gap"))) {
+            PopupError(element, "Popup 只接受 v-model 以及静态 placement、gap 属性，其他样式请写在内容节点上");
+            return;
+        }
+        var parsed = ParseElementProps(element, scope, meta, new());
+        if (parsed.DirectiveErrors) return;
+        if (parsed.Models is not [{ Type.Kind: TypeKind.Boolean } model]) {
+            PopupError(element, "Popup 需要一个可写的布尔型 v-model");
+            return;
+        }
+        var placement = parsed.StaticAttrs.FirstOrDefault(a => a.Name == "placement")?.Raw ?? "bottom";
+        var gap = parsed.StaticAttrs.FirstOrDefault(a => a.Name == "gap")?.Raw ?? "0";
+        if (parsed.StaticAttrs.GroupBy(a => a.Name).Any(g => g.Count() > 1) ||
+            placement is not ("top" or "bottom" or "left" or "right") ||
+            !double.TryParse(gap, NumberStyles.Float, CultureInfo.InvariantCulture, out double distance) ||
+            !float.IsFinite((float)distance) || distance < 0) {
+            PopupError(element, "placement 仅支持 top、bottom、left、right，gap 需要非负数，属性不可重复");
+            return;
+        }
+        var body = new IrNode { SourceTag = "Popup" };
+        CompileContainerChildren(element, scope, body);
+        if (body.Children.Count != 1) {
+            PopupError(element, "Popup 需要且只接受一个内容根节点");
+            return;
+        }
+        owner.Popup = new PopupBinding(model.Target, model.ReadExpr, placement, distance, body.Children[0]);
+    }
+
+    private void CompileContainerChildren(TemplateElement el, Scope scope, IrNode node, bool allowMenu = false)
     {
         var childElements = new List<TemplateNode>();
         foreach (var child in el.Children) {
             if (child is TemplateComment) {
+                continue;
+            }
+
+            if (child is TemplateElement popup && ResolveElementMeta(popup.Tag) is { Native.Kind: "popup" } meta) {
+                if (allowMenu) CompilePopup(popup, scope, node, meta);
+                else PopupError(popup, "请将 Popup 放在锚点容器内");
+                continue;
+            }
+
+            if (child is TemplateElement { Tag: "template" } slot &&
+                slot.Props.Any(p => p.IsDirective && p.Name == "slot")) {
+                if (allowMenu) CompileContextMenu(slot, scope, node);
+                else ReportMenuError(slot, "请将 #contextmenu 放在列表行的容器上");
                 continue;
             }
 

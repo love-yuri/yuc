@@ -271,6 +271,18 @@ public static class CppGenerator {
                 EnsureExpr(ev);
             }
 
+            if (node.Popup is { } popup) {
+                EnsureExpr(popup.Open);
+                EnsureNode(popup.Content);
+            }
+
+            if (node.ContextMenu is { } menu) {
+                foreach (var item in menu) {
+                    if (item.Label?.Expr is { } text) EnsureExpr(text);
+                    if (item.Click is { } click) EnsureExpr(click);
+                }
+            }
+
             if (node.Text?.Expr is not null) {
                 EnsureExpr(node.Text.Expr);
             }
@@ -1682,8 +1694,31 @@ public static class CppGenerator {
             };
         }
 
+        private string EmitContextMenu(List<ContextMenuEntry> menu, GenCtx ctx)
+        {
+            // 只安装工厂。打开时读取标题，选中时执行回调，不创建常驻的布局或文本节点。
+            var items = menu.Select(item => {
+                if (item.Label is null) return "yuri::ui::dsl::MenuSeparator()";
+                string label = item.Label.Expr is { } expr ? EmitValue(expr, ctx) : CppString(item.Label.StaticText!);
+                string click = Lambda("", EmitEffect(item.Click!, ctx));
+                return $"yuri::ui::dsl::MenuItem({label}).on_click({click})";
+            });
+            string body = $"return yuri::ui::dsl::Menu(\n{IndentAll(string.Join(",\n", items), 1)}\n);";
+            return $"context_menu(yuri::ui::dsl::LazyMenu{{ {Lambda("", body)} }})";
+        }
+
         private void AppendCommonAttrs(List<string> parts, IrNode node, GenCtx ctx, bool skipVisible = false)
         {
+            if (node.ContextMenu is { Count: > 0 } menu) parts.Add(EmitContextMenu(menu, ctx));
+            if (node.Popup is { } popup) {
+                string target = RefTargetRef(popup.Target, Prefix(ctx));
+                string placement = char.ToUpperInvariant(popup.Placement[0]) + popup.Placement[1..];
+                string body = EmitNode(popup.Content, ctx);
+                parts.Add($"popup(yuri::ui::dsl::Popup({target})" +
+                          $".placement(yuri::ui::Placement::{placement}).gap({FormatFloat(popup.Gap)})" +
+                          ".dismiss_on_outside_press().dismiss_on_escape().dismiss_on_focus_lost()" +
+                          $".content(\n{IndentAll(body, 1)}\n))");
+            }
             var style = node.Style;
             var baseStyle = style.Base;
             if (baseStyle.PointerEvents is not null) {

@@ -119,6 +119,47 @@ import './shared.css'
 - `@media (prefers-color-scheme: light)` 和 `dark` 读取 `ui::theme::set_theme` 设置的当前主题。用 `light_theme()`、`dark_theme()` 构造，定制主题也可以显式指定 `Theme::dark`。媒体查询内支持单类选择器的 `color`、`background` 和 `background-color` 颜色声明。Tailwind 的 `dark:text-*`、`dark:bg-*` 支持颜色值。
 - 编译时会记录间接导入的 CSS 文件。`yuc build`、`watch` 和 CMake 增量构建能追踪它们，运行时无需解析 CSS。导入环会定位到发生循环的文件。
 
+### 锚定弹层
+
+```vue
+<script setup lang="ts">
+import { ref } from 'yuri-ui'
+const open = ref(false)
+
+function toggle(): void {
+  open.value = !open.value
+}
+</script>
+
+<template>
+  <VBox width="48" height="44">
+    <Button @click="toggle()">音量</Button>
+    <Popup v-model="open" placement="top" gap="8">
+      <VBox width="120" height="48"><Label>音量设置</Label></VBox>
+    </Popup>
+  </VBox>
+</template>
+```
+
+弹层锚定到直接父容器，不占布局空间。`v-model` 使用可写的布尔 ref，`placement` 支持 `top`、`bottom`、`left`、`right`。外部按下、Esc 和失焦会关闭弹层并回写状态。动态类可改变 `transform`、`opacity` 和 `brightness`，状态变化时仅更新对应样式属性。
+
+### 右键菜单
+
+在 `HBox`、`VBox`、`Layers`、`ScrollArea` 等原生容器内使用 `#contextmenu` 命名插槽。和上例一样，`props.item` 是当前行的数据，`select` 是导入的操作。
+
+```vue
+<HBox @click="select(props.item.id)">
+  <Label>{{ props.item.title }}</Label>
+  <template #contextmenu>
+    <MenuItem @click="select(props.item.id)">打开 {{ props.item.title }}</MenuItem>
+  </template>
+</HBox>
+```
+
+`v-slot:contextmenu` 是等价长写法。每个容器只接受一个菜单插槽，插槽中可放置多个 `MenuItem`，两项之间可以使用 `<MenuSeparator />`。标题支持文本和插值，点击事件使用模板已有的作用域和类型检查。给虚拟列表配置逐行操作时，将插槽放在行容器内。
+
+编译器将插槽生成为 `context_menu` 与 `dsl::LazyMenu`。菜单不占布局空间，打开时读取标题，选中才执行 `@click`。同一锚点复用浮层，移除锚点会释放菜单。支持 Esc、失焦、外部点击和滚动列表时关闭。
+
 ## 许可证
 
 本项目采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)。许可证第 2 条将 Anthropic、其关联方及为其利益运行的 Claude、Claude Code 等系统排除在授权范围外。第三方组件沿用各自的许可证。

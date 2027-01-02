@@ -87,8 +87,10 @@ public static class TypesGenerator {
 
     private static string ComponentType(MetadataComponent component)
     {
-        string emits = component.Signals.Count > 0 ? $", {component.Tag}Emits" : "";
-        return $"DefineComponent<{component.Tag}Props{emits}>";
+        bool container = component.Kind is "container" or "scroll";
+        string emits = component.Signals.Count > 0 ? $", {component.Tag}Emits" : container ? ", {}" : "";
+        string slots = container ? ", ContainerSlots" : "";
+        return $"DefineComponent<{component.Tag}Props{emits}{slots}>";
     }
 
     private static string BuildYuriUiDeclaration(Metadata meta)
@@ -124,9 +126,13 @@ public static class TypesGenerator {
             sb.Append('\n');
         }
 
+        sb.Append("export interface DefaultSlots {\n  default?: () => any;\n}\n\n");
+        sb.Append("export interface ContainerSlots extends DefaultSlots {\n");
+        sb.Append("  /** 右键时按需构建原生菜单，可包含 MenuItem 和 MenuSeparator。 */\n");
+        sb.Append("  contextmenu?: () => any;\n}\n\n");
         sb.Append("/** Vue 模板中识别组件所需的构造签名。 */\n");
-        sb.Append("export type DefineComponent<Props = Record<string, unknown>, Emit = {}> = {\n");
-        sb.Append("  new (...args: any[]): { $props: Props; $emit: Emit };\n");
+        sb.Append("export type DefineComponent<Props = Record<string, unknown>, Emit = {}, Slots = DefaultSlots> = {\n");
+        sb.Append("  new (...args: any[]): { $props: Props; $emit: Emit; $slots: Slots };\n");
         sb.Append("  $props: Props;\n");
         sb.Append("};\n\n");
 
@@ -140,8 +146,13 @@ public static class TypesGenerator {
         sb.Append("}\n\n");
 
         foreach (var component in meta.Components) {
-            sb.Append($"export interface {component.Tag}Props extends CommonProps {{\n");
+            bool menu = component.Kind is "menu-item" or "menu-separator";
+            if (menu) sb.Append("/** 仅用于容器的 #contextmenu 插槽。 */\n");
+            bool popup = component.Kind == "popup";
+            if (popup) sb.Append("/** 锚点容器的弹窗，v-model 控制打开与关闭。 */\n");
+            sb.Append($"export interface {component.Tag}Props{(menu || popup ? "" : " extends CommonProps")} {{\n");
             foreach ((string propName, var prop) in component.Properties) {
+                if (popup && propName == component.ModelProp) continue;
                 if (meta.CommonProperties.ContainsKey(propName)) {
                     continue;
                 }
@@ -157,14 +168,15 @@ public static class TypesGenerator {
             if (component.ModelProp is not null && component.ModelEvent is not null &&
                 component.Properties.TryGetValue(component.ModelProp, out var modelProp)) {
                 string modelType = TsTypeForMeta(modelProp.Type, modelProp.Values);
-                sb.Append($"  \"modelValue\"?: {modelType};\n");
+                sb.Append($"  \"modelValue\"{(popup ? "" : "?")}: {modelType};\n");
                 sb.Append($"  \"onUpdate:modelValue\"?: (value: {modelType}) => void;\n");
             }
 
             foreach ((string signalName, var signal) in component.Signals) {
                 string eventName = "on" + char.ToUpperInvariant(signalName[0]) + signalName.Substring(1);
                 sb.Append($"  /** 模板事件 @{signalName} 的处理函数。 */\n");
-                sb.Append($"  {JsonEscape(eventName)}?: ({SignalParameters(signal)}) => void;\n");
+                string optional = component.Kind == "menu-item" && signalName == "click" ? "" : "?";
+                sb.Append($"  {JsonEscape(eventName)}{optional}: ({SignalParameters(signal)}) => void;\n");
             }
 
             sb.Append("}\n\n");
@@ -200,7 +212,9 @@ public static class TypesGenerator {
                 continue;
             }
 
-            markupTypeNames[tag] = $"DefineComponent<{typeName}>";
+            markupTypeNames[tag] = markup.Role == "container"
+                ? $"DefineComponent<{typeName}, {{}}, ContainerSlots>"
+                : $"DefineComponent<{typeName}>";
             if (markup.Role == "text" && meta.Components.Any(c => c.Tag == "Label")) {
                 sb.Append($"export interface {typeName} extends LabelProps {{\n}}\n\n");
                 continue;
@@ -253,17 +267,36 @@ public static class TypesGenerator {
         tag["js"] = new JsonObject { ["events"] = events };
     }
 
+    private static void AddContextMenuSlot(JsonObject element)
+    {
+        element["vue-slots"] = new JsonArray(new JsonObject {
+            ["name"] = "contextmenu",
+            ["description"] = "右键时打开的原生菜单，支持 MenuItem 和 MenuSeparator"
+        });
+    }
+
     private static JsonObject BuildWebTypes(Metadata meta)
     {
         var tags = new JsonArray();
         foreach (var component in meta.Components) {
             var attributes = new JsonArray();
-            IrJson.AddNode(attributes, new JsonObject {
-                ["name"] = "class",
-                ["description"] = "静态或 Tailwind 工具类，可配合 :class 动态切换"
-            });
+            bool menu = component.Kind is "menu-item" or "menu-separator";
+            bool popup = component.Kind == "popup";
+            if (popup) {
+                IrJson.AddNode(attributes, new JsonObject {
+                    ["name"] = "v-model",
+                    ["required"] = true,
+                    ["description"] = "浮层开关，需要可写布尔 ref"
+                });
+            } else if (!menu) {
+                IrJson.AddNode(attributes, new JsonObject {
+                    ["name"] = "class",
+                    ["description"] = "静态或 Tailwind 工具类，可配合 :class 动态切换"
+                });
+            }
 
             foreach ((string propName, var prop) in component.Properties) {
+                if (popup && propName == component.ModelProp) continue;
                 var attr = new JsonObject {
                     ["name"] = propName,
                     ["description"] = prop.Setter is not null ? $"控件属性 {prop.Setter}" : ""
@@ -288,24 +321,27 @@ public static class TypesGenerator {
                 }
             }
 
-            foreach ((string common, var prop) in meta.CommonProperties) {
-                IrJson.AddNode(attributes, new JsonObject {
-                    ["name"] = common,
-                    ["description"] = "通用布局属性",
-                    ["value"] = new JsonObject { ["type"] = prop.Type }
-                });
+            if (!menu && !popup) {
+                foreach ((string common, var prop) in meta.CommonProperties) {
+                    IrJson.AddNode(attributes, new JsonObject {
+                        ["name"] = common,
+                        ["description"] = "通用布局属性",
+                        ["value"] = new JsonObject { ["type"] = prop.Type }
+                    });
 
-                IrJson.AddNode(attributes, new JsonObject {
-                    ["name"] = $":{common}",
-                    ["description"] = $"动态绑定 {common}"
-                });
+                    IrJson.AddNode(attributes, new JsonObject {
+                        ["name"] = $":{common}",
+                        ["description"] = $"动态绑定 {common}"
+                    });
+                }
             }
 
             var element = new JsonObject {
                 ["name"] = component.Tag,
-                ["description"] = $"{component.Kind} 原生控件",
+                ["description"] = popup ? "锚定父容器的浮层，按 Esc 或点击外部时关闭" : menu ? "容器 #contextmenu 插槽的菜单项或分隔线" : $"{component.Kind} 原生控件",
                 ["attributes"] = attributes
             };
+            if (component.Kind is "container" or "scroll") AddContextMenuSlot(element);
             AddWebEvents(element, attributes, component.Signals);
             IrJson.AddNode(tags, element);
         }
@@ -319,6 +355,7 @@ public static class TypesGenerator {
                 ["description"] = $"映射为 {markup.Role} 的受支持标签",
                 ["attributes"] = attrList
             };
+            if (markup.Role == "container") AddContextMenuSlot(element);
             if (markup.Role == "button") {
                 var button = meta.Components.FirstOrDefault(c => c.Tag == "Button");
                 AddWebEvents(element, attrList, button?.Signals ?? new() { ["click"] = new MetadataSignal() });

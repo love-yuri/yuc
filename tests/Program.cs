@@ -162,6 +162,46 @@ public static class Program
                             !cpp.Contains("box.set_style(spec)"), cpp);
                 } finally { Cleanup(dir); }
             });
+            await Test("Popup 使用布尔 ref 锚定父容器，不作为普通布局子项", async () =>
+            {
+                var dir = TempDir();
+                try {
+                    const string source = """
+                        <script setup lang="ts">
+                        import { ref } from 'yuri-ui'
+                        const open = ref(false)
+                        </script>
+                        <template>
+                          <VBox>
+                            <Label>音量</Label>
+                            <Popup v-model="open" placement="top" gap="8"><VBox><Label>50%</Label></VBox></Popup>
+                          </VBox>
+                        </template>
+                        """;
+                    WriteFile(dir, "app.vue", source);
+                    var result = await Run(["build", "app.vue", "--out", "gen"], dir);
+                    Require(result.Code == 0, result.Stderr);
+                    var cpp = File.ReadAllText(Path.Combine(dir, "gen", "app.cppm"));
+                    Require(cpp.Contains("popup(yuri::ui::dsl::Popup(") && cpp.Contains("Placement::Top") &&
+                            cpp.Contains(".dismiss_on_escape()") && cpp.Contains(".dismiss_on_focus_lost()"), cpp);
+                    result = await Run(["ir", "app.vue", "--out", "app.json"], dir);
+                    Require(result.Code == 0, result.Stderr);
+                    var root = JsonNode.Parse(File.ReadAllText(Path.Combine(dir, "app.json")))!["blocks"]!["app.vue"]!["root"]!;
+                    Require(root["children"]!.AsArray().Count == 1 && root["popup"]!["gap"]!.GetValue<double>() == 8,
+                            "浮层内容不应参与锚点测量");
+                    foreach (var invalid in new[] {
+                            source.Replace("ref(false)", "ref(1)"),
+                            source.Replace("gap=\"8\"", "gap=\"-1\""),
+                            source.Replace("placement=\"top\"", "placement=\"invalid\""),
+                            source.Replace("<Label>50%</Label></VBox>", "</VBox><VBox/>"),
+                            source.Replace("v-model=\"open\"", ":open=\"open\"")
+                    }) {
+                        WriteFile(dir, "bad.vue", invalid);
+                        result = await Run(["check", "bad.vue"], dir);
+                        Require(result.Code == 1 && result.Stderr.Contains("INVALID_POPUP"), result.Stderr);
+                    }
+                } finally { Cleanup(dir); }
+            });
             await Test("示例组件通过检查", async () =>
             {
                 var r = await Run(["check", "examples/app.vue", "examples/counter.vue", "examples/example.vue", "examples/song_item.vue",
@@ -641,6 +681,94 @@ public static class Program
                         "Vue 调用失效时仍应同步类型");
                 }
                 finally { Cleanup(app); }
+            });
+            await Test("右键插槽复用行作用域，C++ 与 IR 均将菜单独立于布局", async () =>
+            {
+                var dir = TempDir();
+                try
+                {
+                    WriteFile(dir, "src/row.vue", """
+                        <script setup lang="ts">
+                        const props = defineProps<{ id: string }>()
+                        const emit = defineEmits<{ play: [id: string], queue: [id: string] }>()
+                        </script>
+                        <template>
+                          <HBox @click="emit('play', props.id)">
+                            <Label>{{ props.id }}</Label>
+                            <template #contextmenu>
+                              <MenuItem @click="emit('queue', props.id)">下一首播放</MenuItem>
+                              <MenuSeparator />
+                              <MenuItem v-on:click="emit('play', props.id)">播放 {{ props.id }}</MenuItem>
+                            </template>
+                          </HBox>
+                        </template>
+                        """);
+                    var r = await Run(["build", "src/row.vue", "--root", "src"], dir);
+                    Require(r.Code == 0, r.Stderr);
+                    string code = File.ReadAllText(Path.Combine(dir, "generated", "cppm", "row.cppm"));
+                    Require(code.Split(".context_menu(").Length == 2 && code.Contains("dsl::LazyMenu") &&
+                        code.Contains("dsl::MenuItem(\"下一首播放\")") && code.Contains("dsl::MenuSeparator()") &&
+                        code.Contains("props_.id.get()") && code.Contains("concat_expression"), code);
+                    var irFile = Path.Combine(dir, "row.json");
+                    var irRun = await Run(["ir", "src/row.vue", "--root", "src", "--out", irFile], dir);
+                    Require(irRun.Code == 0, irRun.Stderr);
+                    var block = JsonNode.Parse(File.ReadAllText(irFile))!["blocks"]!.AsObject().Single().Value!;
+                    var root = block["root"]!;
+                    var menu = root["contextMenu"]!.AsArray();
+                    Require(root["children"]!.AsArray().Count == 1 && root["events"]!["click"] != null &&
+                        menu.Count == 3 && menu[0]!["staticText"]!.GetValue<string>() == "下一首播放" &&
+                        menu[0]!["click"] != null && menu[1]!["separator"]!.GetValue<bool>() &&
+                        menu[2]!["expr"] != null, root.ToJsonString());
+                    WriteFile(dir, "src/list.vue", """
+                        <script setup lang="ts">
+                        import { ref } from 'yuri-ui'
+                        const rows = ref(['A', 'B'])
+                        const active = ref('')
+                        function pick(id: string): void { active.value = id }
+                        </script>
+                        <template>
+                          <VBox>
+                            <HBox v-for="id in rows" :key="id">
+                              <template v-slot:contextmenu>
+                                <MenuItem @click="pick(id)">{{ id }}</MenuItem>
+                              </template>
+                            </HBox>
+                          </VBox>
+                        </template>
+                        """);
+                    var rows = await Run(["build", "src/list.vue", "--root", "src"], dir);
+                    Require(rows.Code == 0, rows.Stderr);
+                    var list = File.ReadAllText(Path.Combine(dir, "generated", "cppm", "list.cppm"));
+                    Require(list.Contains("ForEach") && list.Split(".context_menu(").Length == 2, list);
+                }
+                finally { Cleanup(dir); }
+            });
+            await Test("菜单插槽拒绝非法位置、条目和无效回调", async () =>
+            {
+                var dir = TempDir();
+                try
+                {
+                    const string item = "<MenuItem @click=\"pick\">选中</MenuItem>";
+                    const string slot = "<template #contextmenu>" + item + "</template>";
+                    foreach (string body in new[] {
+                        item, "<MenuSeparator />", slot + slot, "<template #contextmenu/>",
+                        "<template #other>" + item + "</template>",
+                        "<template #contextmenu><Label>错误</Label></template>",
+                        "<template #contextmenu><MenuItem>没有动作</MenuItem></template>",
+                        "<template #contextmenu><MenuItem @click=\"pick\" /></template>",
+                        "<template #contextmenu>" + item + "<MenuSeparator /></template>",
+                        "<template #contextmenu><MenuSeparator />" + item + "</template>",
+                        "<template #contextmenu><MenuItem @click=\"missing()\">错误</MenuItem></template>"
+                    })
+                    {
+                        var file = WriteFile(dir, "bad.vue",
+                            "<script setup lang=\"ts\">\nfunction pick(): void {}\n</script>\n" +
+                            $"<template><HBox>{body}</HBox></template>");
+                        var r = await Run(["check", file], dir);
+                        Require(r.Code != 0 && r.Stderr.Contains("bad.vue:4:"), body + " " + r.Stderr);
+                    }
+                }
+                finally { Cleanup(dir); }
             });
             await Test("build 生成 C++ 模块、IR 和依赖清单，内容未变时保留时间戳", async () =>
             {
