@@ -14,6 +14,7 @@ public sealed class ScriptProgram {
 }
 
 public sealed class ImportSpecAst : AstNode {
+    public bool TypeOnly;
     public string Imported = "";
     public string Local = "";
 }

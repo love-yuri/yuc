@@ -1,5 +1,6 @@
 using System.Text;
 using Yuc.Parsing;
+using Yuc.Ir;
 
 namespace Yuc.CodeGen;
 
@@ -76,6 +77,74 @@ internal sealed class CppTypes {
         if (Primitive(type) is { } simple) return simple;
         if (!_types.ContainsKey(type)) type = type.Split("::").Last();
         return _types.GetValueOrDefault(type) is not null ? _aliases.GetValueOrDefault(type) : null;
+    }
+
+    // .vue 中直接导入返回 Property<T>& 的零参函数，向脚本暴露 Ref<T>，
+    // 模板继续借用原属性的 expression，尤其避免复制列表或重复订阅。
+    private static string? Inner(string type, string wrapper)
+    {
+        int angle = type.IndexOf('<');
+        return angle > 0 && type.EndsWith('>') && type[..angle].Split("::").Last() == wrapper
+            ? type[(angle + 1)..^1] : null;
+    }
+
+    public TsType? StateValue(NativeModule mod, string type)
+    {
+        if (Primitive(type) is "number" or "string" or "boolean") {
+            return Semantics.TypeOps.MetadataType(Primitive(type)!);
+        }
+        if (Inner(type, "vector") is { } item && StateValue(mod, item) is { } element) {
+            return TsType.ArrayOf(element);
+        }
+
+        var matches = Visible(mod).Where(d => d.Kind is "class" or "struct" &&
+            (d.Name == type || d.Namespace + "::" + d.Name == type)).ToArray();
+        if (matches.Select(m => m.Namespace).Distinct().Count() != 1) return null;
+        var decl = matches.MaxBy(m => m.Members.Count)!;
+        var fields = new Dictionary<string, TsType>();
+        foreach (var field in decl.Members.Where(m => m.Kind == "field" && !m.Static)) {
+            if (Primitive(field.Type) is "number" or "string" or "boolean") {
+                fields[field.Name] = Semantics.TypeOps.MetadataType(Primitive(field.Type)!);
+            }
+        }
+        if (fields.Count == 0) return null;
+        return new TsType { Kind = TypeKind.Object, Fields = fields, Source = "cpp", NativeModule = mod.Name,
+            Name = decl.Namespace + "::" + decl.Name };
+    }
+
+    public TsType? State(NativeModule mod, CppDecl fn)
+    {
+        if (fn.Reference && fn.Args.Count == 0 && Inner(fn.Type, "Property") is { } type) {
+            return StateValue(mod, type);
+        }
+        return null;
+    }
+
+    // PascalCase 的 Create 工厂可作为原生组件使用。输入为 Expression<T>，
+    // 末尾的 onXxx 回调对应 @xxx，保持 C++ 形参顺序。
+    public static ComponentRefInfo? Factory(NativeModule mod, CppDecl fn)
+    {
+        if (fn.Type is not ("yuri::ui::dsl::Create" or "ui::dsl::Create" or "dsl::Create") ||
+            fn.Name.Length == 0 || !char.IsUpper(fn.Name[0])) return null;
+        var info = new ComponentRefInfo { NativeModule = mod.Name, ModuleName = mod.Module,
+            ClassName = fn.Name, Namespace = fn.Namespace, Factory = fn.Namespace + "::" + fn.Name };
+        foreach (var arg in fn.Args) {
+            if (info.DefaultSlot) return null;
+            if (arg.Type is "ui::dsl::Create" or "yuri::ui::dsl::Create" or "dsl::Create") {
+                info.DefaultSlot = true;
+                continue;
+            }
+            if (arg.Type == "std::function<void()>" && arg.Name.StartsWith("on", StringComparison.Ordinal) &&
+                arg.Name.Length > 2 && char.IsUpper(arg.Name[2])) {
+                info.Emits.Add(new EmitDecl { Name = char.ToLowerInvariant(arg.Name[2]) + arg.Name[3..] });
+                continue;
+            }
+            if (info.Emits.Count != 0 || Inner(arg.Type, "Expression") is not { } input ||
+                input is not ("std::string" or "bool" or "double")) return null;
+            info.Props.Add(new PropDecl { Name = arg.Name, Required = true,
+                Type = Semantics.TypeOps.MetadataType(Primitive(input)!) });
+        }
+        return info;
     }
 
     internal static string Identifier(string name) => Reserved.Contains(name) ? "_" + name : name;
@@ -193,7 +262,20 @@ internal sealed class CppTypes {
         var signatures = new HashSet<string>();
         foreach (var fn in mod.Items.Where(d => d.Kind == "function")) {
             string name = Identifier(fn.Name);
-            string line = $"export declare function {name}({Parameters(mod, fn)}): {TypeName(mod, fn.Type)};";
+            string line;
+            if (State(mod, fn) is not null) {
+                string reference = fn.Readonly ? "ReadonlyRef" : "Ref";
+                line = $"export declare const {name}: import('yuri-ui').{reference}<{TypeName(mod, Inner(fn.Type, "Property")!)}>;";
+            } else if (Factory(mod, fn) is { } factory) {
+                var props = factory.Props.Select(p => $"{p.Name}: {Semantics.TypeOps.TypeToString(p.Type)}")
+                    .Concat(fn.Args.Skip(factory.Props.Count).Take(factory.Emits.Count).Select(a => $"{a.Name}?: () => void"));
+                string shape = $"{{ {string.Join("; ", props)} }}";
+                line = factory.DefaultSlot
+                    ? $"export declare const {name}: import('yuri-ui').DefineComponent<{shape}, {{}}, {{ default: () => any }}>;"
+                    : $"export declare const {name}: (props: {shape}) => any;";
+            } else {
+                line = $"export declare function {name}({Parameters(mod, fn)}): {TypeName(mod, fn.Type)};";
+            }
             if (signatures.Add(line)) sb.Append(line).Append('\n');
             names.Add(name);
         }

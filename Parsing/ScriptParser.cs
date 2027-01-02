@@ -327,12 +327,10 @@ public sealed class ScriptParser {
             return stmt;
         }
 
-        if (Current.Text == "type" && Peek(1).Text != "from" && Peek(1).Text != "," && Peek(1).Text != "{") {
-            // import type ... 仅在明确说明类型导入时忽略
-            if (Peek(1).Text == "{" || Peek(1).Kind == TokenKind.Identifier) {
-                stmt.TypeOnly = true;
-                Advance();
-            }
+        if (Current.Text == "type" && Peek(1).Text != "from" &&
+            (Peek(1).Text is "{" or "*" || Peek(1).Kind == TokenKind.Identifier)) {
+            stmt.TypeOnly = true;
+            Advance();
         }
 
         if (Current.Kind == TokenKind.Identifier && Current.Text != "from") {
@@ -362,6 +360,8 @@ public sealed class ScriptParser {
                     continue;
                 }
 
+                bool typeOnly = Current.Text == "type" && Peek(1).Kind == TokenKind.Identifier && Peek(1).Text != "as";
+                if (typeOnly) Advance();
                 var importedToken = ExpectIdentifier();
                 string imported = importedToken.Text;
                 var localToken = importedToken;
@@ -371,6 +371,7 @@ public sealed class ScriptParser {
                 }
 
                 stmt.Named.Add(new ImportSpecAst {
+                    TypeOnly = typeOnly,
                     Imported = imported,
                     Local = localToken.Text,
                     Start = importedToken.Start,

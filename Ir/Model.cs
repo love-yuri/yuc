@@ -50,6 +50,7 @@ public enum TypeKind {
 
 /// <summary>脚本与模板共享的类型。</summary>
 public sealed class TsType {
+    internal string? NativeModule;
     public TsType? Element;
     public Dictionary<string, TsType>? Fields;
     public TypeKind Kind;
@@ -324,6 +325,10 @@ public sealed class FunctionDecl {
 }
 
 public sealed class ComponentRefInfo {
+    // 非空时为 C++ DSL 控件工厂，不导入额外的 .vue 模块。
+    public string? NativeModule;
+    public string? Factory;
+    public bool DefaultSlot;
     public string ClassName = "";
     public List<EmitDecl> Emits = new();
     public string ModuleName = "";
@@ -592,6 +597,7 @@ public sealed class IrNode {
     public ListData? List;
     public bool? NeedsBorder;
     public Expr? Show;
+    public Expr? ComponentKey;
     public SourceLoc Source = new();
     public string? Scroll;
     public string SourceTag = "";

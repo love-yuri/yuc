@@ -140,6 +140,7 @@ public sealed class ScriptAnalyzer {
     private readonly Scope _rootScope = new();
     private readonly int _scriptOffset;
     private readonly Dictionary<string, string> _sdkImports = new();
+    private readonly Dictionary<string, TsType> _recordTypes = new();
     private readonly bool _shorthand;
 
     public ScriptAnalyzer(
@@ -290,8 +291,24 @@ public sealed class ScriptAnalyzer {
     {
         int start = AbsStart(statement, ctx);
         int end = AbsEnd(statement, ctx);
-        if (statement.TypeOnly) {
-            return;
+        // 类型导入没有运行时符号，只在真正使用字段或 props 时引入对应 C++ 模块。
+        if (statement.TypeOnly || statement.Named.Any(spec => spec.TypeOnly)) {
+            if (_meta.Modules.TryGetValue(statement.Module, out var owner) && owner.ResolveRecord is not null) {
+                foreach (var spec in statement.Named.Where(s => statement.TypeOnly || s.TypeOnly)) {
+                    if (owner.ResolveRecord(spec.Imported) is not { Kind: TypeKind.Object } record) {
+                        Report(AbsStart(spec, ctx), AbsEnd(spec, ctx),
+                            $"模块 \"{statement.Module}\" 没有可绑定的记录类型 \"{spec.Imported}\"",
+                            "请导出具有公开字段的 C++ 结构体");
+                        continue;
+                    }
+                    if (!_recordTypes.TryAdd(spec.Local, record)) {
+                        Report(AbsStart(spec, ctx), AbsEnd(spec, ctx), $"重复导入类型 \"{spec.Local}\"");
+                    }
+                    Output.AppImports[spec.Local] = (statement.Module, spec.Imported,
+                        new MetadataModuleExport { Kind = "type", Cpp = record.Name, StateType = record });
+                }
+            }
+            if (statement.TypeOnly) return;
         }
 
         if (statement.Bare) {
@@ -316,6 +333,7 @@ public sealed class ScriptAnalyzer {
             }
 
             foreach (var spec in statement.Named) {
+                if (spec.TypeOnly) continue;
                 string imported = spec.Imported;
                 string local = spec.Local;
                 if (!_meta.SdkExports.ContainsKey(imported)) {
@@ -431,6 +449,7 @@ public sealed class ScriptAnalyzer {
         }
 
         foreach (var spec in statement.Named) {
+            if (spec.TypeOnly) continue;
             string imported = spec.Imported;
             string local = spec.Local;
             if (!mod.Exports.TryGetValue(imported, out var info)) {
@@ -445,11 +464,14 @@ public sealed class ScriptAnalyzer {
             }
 
             Output.AppImports[local] = (moduleName, imported, info);
-            if (info.Kind == "state") {
+            if (info.Factory is { } factory) {
+                Output.LocalComponents[local] = factory;
+                _rootScope.Symbols[local] = new ComponentSymbol { Info = factory, Loc = locSpan };
+            } else if (info.Kind == "state") {
                 _rootScope.Symbols[local] = new AppStateSymbol {
                     Module = moduleName,
                     Name = imported,
-                    Type = TypeOps.MetadataType(info.Type ?? "any"),
+                    Type = info.StateType ?? TypeOps.MetadataType(info.Type ?? "any"),
                     Writable = info.Writable,
                     Loc = locSpan
                 };
@@ -2455,6 +2477,9 @@ public sealed class ScriptAnalyzer {
             }
             case TupleTypeSyntax:
                 return ReportUnsupportedType("TupleType", startAbs, endAbs);
+            case TypeRefSyntax reference when _recordTypes.TryGetValue(reference.Name, out var record) &&
+                                              reference.End - reference.Start == reference.Name.Length:
+                return record;
             case TypeRefSyntax:
                 return ReportUnsupportedType("TypeReference", startAbs, endAbs);
             case UnsupportedTypeSyntax unsupported:

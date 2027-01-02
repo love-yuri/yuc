@@ -119,6 +119,56 @@ import './shared.css'
 - `@media (prefers-color-scheme: light)` 和 `dark` 读取 `ui::theme::set_theme` 设置的当前主题。用 `light_theme()`、`dark_theme()` 构造，定制主题也可以显式指定 `Theme::dark`。媒体查询内支持单类选择器的 `color`、`background` 和 `background-color` 颜色声明。Tailwind 的 `dark:text-*`、`dark:bg-*` 支持颜色值。
 - 编译时会记录间接导入的 CSS 文件。`yuc build`、`watch` 和 CMake 增量构建能追踪它们，运行时无需解析 CSS。导入环会定位到发生循环的文件。
 
+### 原生属性、组件和记录类型
+
+原生模块中导出的零参函数可返回 `const ui::Property<T>&` 或 `ui::Property<T>&`。`yuc types` 分别生成 `ReadonlyRef<T>` 和 `Ref<T>`，模板自动取值，在脚本中使用 `.value`。列表可直接使用公开结构体字段。
+
+```cpp
+// src/catalog.cppm 中的接口示例，定义由应用提供
+export module catalog;
+import std;
+import yuri.ui;
+
+export namespace catalog {
+  struct Entry {
+    std::string id;
+    std::string title;
+    bool operator==(const Entry &) const = default;
+  };
+  const yuri::ui::Property<std::vector<Entry>> &entries();
+  void more();
+  void select(std::string id);
+  yuri::ui::dsl::Create Cover(yuri::ui::Expression<std::string> src, std::function<void()> onClick);
+}
+```
+
+```vue
+<!-- src/row.vue -->
+<script setup lang="ts">
+import { type Entry, Cover, select } from '@app/catalog'
+const props = defineProps<{ item: Entry }>()
+</script>
+
+<template>
+  <HBox>
+    <VBox width="48" flex="0">
+      <Cover :src="props.item.id" @click="select(props.item.id)" />
+    </VBox>
+    <Label>{{ props.item.title }}</Label>
+  </HBox>
+</template>
+```
+
+`import type { Entry as RowData }` 也可用。记录型 props 通过只读表达式传入，固定行只在挂载时保存一份参数快照。记录字段支持普通字符串、数值和布尔值。可直接导入首字母大写、返回 `ui::dsl::Create` 的原生工厂。输入依次为 `Expression<std::string>`、`Expression<bool>` 或 `Expression<double>` 的任意组合，尾部 `std::function<void()> onXxx` 对应无参事件 `@xxx`。独立预览器不会装载应用的任意 C++ 实现。包含自定义绘制工厂的页面请在编译后的应用中验证。
+
+原生工厂最后还可以声明一个 `ui::dsl::Create content` 参数。示例签名为 `ui::dsl::Create LyricsSurface(std::function<void()> onToggle, ui::dsl::Create content)`。此时模板提供一个默认插槽根节点，由工厂在原生宿主中挂载。`yuc types` 也会声明组件的默认插槽和事件。
+
+### 组件重置与文字对齐
+
+在循环外可为导入的 Vue 组件和原生工厂绑定 `:key`，例如 `<Paw :key="round" />`。键支持字符串、数字和布尔值。键变化时重建组件，键未变时保留内部状态。
+
+`VBox`、`HBox`、`Layers` 和 `ScrollArea` 可直接绑定 `@click`。`title` 支持固定文本和 `:title` 字符串绑定。装饰层可用 `pointer-events-none` 跳过命中测试，用 `pointer-events-auto` 恢复。标签内的文字可用静态 `text-align: left`、`center` 或 `right` 对齐，对应工具类为 `text-left`、`text-center`、`text-right`。
+
 ### 锚定弹层
 
 ```vue

@@ -462,6 +462,13 @@ public sealed class TemplateCompiler {
         }
 
         if (elementMeta.Kind == "component" && elementMeta.Component is not null) {
+            if (vForDir is null && parsed.KeyExpr is { } componentKey) {
+                if (componentKey.Type.Kind is not (TypeKind.String or TypeKind.Number or TypeKind.Boolean)) {
+                    _host.Report(locStart, locEnd, "组件 :key 需要字符串、数字或布尔值");
+                } else {
+                    node.ComponentKey = componentKey;
+                }
+            }
             return CompileComponentElement(el, scope, node, parsed, elementMeta.Component);
         }
 
@@ -1989,6 +1996,16 @@ public sealed class TemplateCompiler {
             );
 
             node.Show = null;
+        }
+
+        if (info.DefaultSlot) {
+            CompileContainerChildren(el, scope, node);
+            if (node.Children.Count != 1) {
+                _host.Report(_host.TemplateStart + el.Start, _host.TemplateStart + el.End,
+                    $"原生组件 <{el.Tag}> 的默认插槽需要一个根节点",
+                    "请用 VBox、HBox 或 Layers 包裹内容", "INVALID_NATIVE_SLOT");
+            }
+            return node;
         }
 
         foreach (var child in el.Children) {

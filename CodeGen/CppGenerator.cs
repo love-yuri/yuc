@@ -287,6 +287,7 @@ public static class CppGenerator {
                 EnsureExpr(node.Text.Expr);
             }
 
+            if (node.ComponentKey is not null) EnsureExpr(node.ComponentKey);
             if (node.Show is not null) {
                 EnsureExpr(node.Show);
             }
@@ -309,6 +310,7 @@ public static class CppGenerator {
                 EnsureNode(node.List.Body);
             }
 
+            if (node.Component?.NativeModule is { } native) AddAppImport(native);
             if (node.ComponentProps is not null) {
                 foreach (var prop in node.ComponentProps.Values) {
                     if (prop.Expr is not null) {
@@ -447,7 +449,8 @@ public static class CppGenerator {
                 return;
             }
 
-            if (type.Kind == TypeKind.Object) {
+            if (type.NativeModule is not null) AddAppImport(type.NativeModule);
+            if (type.Kind == TypeKind.Object && type.Source != "cpp") {
                 type.Name ??= UniqueStructName(PascalCaseName(hint));
                 string name = type.Name;
                 if (_fieldsByStruct.ContainsKey(name)) {
@@ -512,6 +515,7 @@ public static class CppGenerator {
 
         private string FieldName(TsType objType, string property)
         {
+            if (objType.Source == "cpp") return property;
             if (objType.Kind == TypeKind.Object && objType.Name is not null &&
                 _fieldsByStruct.TryGetValue(objType.Name, out var map) &&
                 map.TryGetValue(property, out string? mapped)) {
@@ -620,7 +624,9 @@ public static class CppGenerator {
         {
             if (_meta.Modules.TryGetValue(moduleName, out var mod) && mod.Exports.TryGetValue(name, out var info)) {
                 string raw = info.Getter ?? info.Cpp ?? name;
-                return Regex.Replace(raw, @"\(\)\s*$", "");
+                string accessor = Regex.Replace(raw, @"\(\)\s*$", "");
+                string ns = AppNamespace(moduleName);
+                return ns.Length > 0 ? $"{ns}::{accessor}" : accessor;
             }
 
             return name;
@@ -676,8 +682,10 @@ public static class CppGenerator {
             lines.Add($"export struct {b.ClassName}Props {{");
             foreach (var prop in b.Props) {
                 string cpp = CppType(prop.Type);
+                string expression = prop.Type.Source == "cpp" ? $"const {cpp} &" : cpp;
+                string factory = prop.Type.Source == "cpp" ? "record_expression" : "constant";
                 lines.Add(
-                    $"  yuri::ui::Expression<{cpp}> {PropField(prop.Name)} = yuri::ui::views::constant<{cpp}>({DefaultValue(prop.Type)});");
+                    $"  yuri::ui::Expression<{expression}> {PropField(prop.Name)} = yuri::ui::views::{factory}<{cpp}>({DefaultValue(prop.Type)});");
             }
 
             lines.Add("};");
@@ -857,7 +865,7 @@ public static class CppGenerator {
             return target switch {
                 RefTargetRef r => $"{prefix}{StateMember(r.Name)}",
                 RefTargetPropRef p => $"{prefix}props_.{PropField(p.Name)}",
-                RefTargetAppState a => $"{prefix}{AppNamespace(a.Module)}::{AppStateAccessor(a.Module, a.Name)}()",
+                RefTargetAppState a => $"{AppStateAccessor(a.Module, a.Name)}()",
                 _ => prefix
             };
         }
@@ -884,7 +892,7 @@ public static class CppGenerator {
                 case DarkSchemeExpr:
                     return "yuri::ui::views::dark_scheme().get()";
                 case AppStateExpr app:
-                    return $"{AppNamespace(app.Module)}::{AppStateAccessor(app.Module, app.Name)}().get()";
+                    return $"{AppStateAccessor(app.Module, app.Name)}().get()";
                 case LocalExpr local:
                     return ctx.RowParams.GetValueOrDefault(local.Name, SanitizeIdent(local.Name));
                 case MemberExpr member:
@@ -1059,7 +1067,7 @@ public static class CppGenerator {
                     return new TplResult { Code = "yuri::ui::views::dark_scheme()", Reactive = true };
                 case AppStateExpr app:
                     return new TplResult {
-                        Code = $"{AppNamespace(app.Module)}::{AppStateAccessor(app.Module, app.Name)}().expression()",
+                        Code = $"{AppStateAccessor(app.Module, app.Name)}().expression()",
                         Reactive = true
                     };
                 case LocalExpr local:
@@ -2462,26 +2470,39 @@ public static class CppGenerator {
 
         private string EmitComponent(IrNode node, GenCtx ctx)
         {
+            string body = EmitComponentFactory(node, ctx);
+            if (node.ComponentKey is not { } expr) return body;
+
+            var key = EmitTpl(expr, ctx);
+            if (!key.Reactive) return body;
+            return $"yuri::ui::dsl::Keyed({key.Code}, [=]() {{\n{IndentAll("return " + body + ";", 1)}\n}})";
+        }
+
+        private string EmitComponentFactory(IrNode node, GenCtx ctx)
+        {
             var info = node.Component!;
             var qualified = $"{info.Namespace}::{info.ClassName}";
             var propsParts = new List<string>();
+            bool native = info.Factory is not null;
             foreach (var prop in info.Props) {
                 if (node.ComponentProps is null || !node.ComponentProps.TryGetValue(prop.Name, out var given)) {
                     continue;
                 }
 
                 string cpp = CppType(prop.Type);
-                string field = PropFieldForComponent(prop.Name);
+                string initializer = native ? "" : $".{PropFieldForComponent(prop.Name)} = ";
                 if (given.HasLiteral) {
                     propsParts.Add(
-                        $".{field} = yuri::ui::views::constant<{cpp}>({CppLiteralForType(given.Literal, prop.Type)})");
+                        $"{initializer}yuri::ui::views::constant<{cpp}>({CppLiteralForType(given.Literal, prop.Type)})");
                 } else if (given.Expr is not null) {
                     var tpl = EmitTpl(given.Expr, ctx);
-                    if (tpl.Reactive) {
-                        propsParts.Add($".{field} = yuri::ui::views::value_expression({tpl.Code})");
+                    if (!native && prop.Type.Source == "cpp") {
+                        propsParts.Add($"{initializer}yuri::ui::views::record_expression<{cpp}>({tpl.Code})");
+                    } else if (tpl.Reactive) {
+                        propsParts.Add($"{initializer}yuri::ui::views::value_expression({tpl.Code})");
                     } else {
                         propsParts.Add(
-                            $".{field} = yuri::ui::views::constant<{cpp}>({CoerceToType(tpl.Code, prop.Type)})");
+                            $"{initializer}yuri::ui::views::constant<{cpp}>({CoerceToType(tpl.Code, prop.Type)})");
                     }
                 }
             }
@@ -2489,6 +2510,7 @@ public static class CppGenerator {
             var eventParts = new List<string>();
             foreach (var emit in info.Emits) {
                 if (node.ComponentEvents is null || !node.ComponentEvents.TryGetValue(emit.Name, out var handler)) {
+                    if (native) eventParts.Add("{}");
                     continue;
                 }
 
@@ -2508,9 +2530,18 @@ public static class CppGenerator {
                 };
                 string call = EmitEffect(handler, eventCtx);
 
-                eventParts.Add($".{field} = {Lambda(args, call)}");
+                eventParts.Add(native ? Lambda(args, call) : $".{field} = {Lambda(args, call)}");
             }
 
+            if (native) {
+                if (info.DefaultSlot) {
+                    // 保留插槽作用域，按原生容器给出的父控件直接挂载，不增加中转 Widget。
+                    var content = EmitNode(node.Children.Single(), ctx);
+                    eventParts.Add(Lambda("yuri::ui::Widget &slot_parent",
+                        $"return yuri::ui::dsl::mount_into(slot_parent,\n{IndentAll(content, 1)}\n);"));
+                }
+                return $"{info.Factory}({string.Join(", ", propsParts.Concat(eventParts))})";
+            }
             var lines = new List<string> { $"{qualified}(" };
             var propLines = FormatStructInitializer($"{qualified}Props", propsParts, 1);
             propLines[^1] += ",";
@@ -2556,7 +2587,7 @@ public static class CppGenerator {
             var (source, key) = test.Left is LiteralExpr
                 ? (test.Right, test.Left)
                 : (test.Left, test.Right);
-            if (source is not (RefExpr or PropRefExpr) ||
+            if (source is not (RefExpr or PropRefExpr or AppStateExpr) ||
                 key is not LiteralExpr { Value: double or string or bool } literal ||
                 source.Type.Kind != key.Type.Kind) {
                 return null;

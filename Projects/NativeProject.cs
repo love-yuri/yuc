@@ -137,7 +137,10 @@ internal sealed class NativeProject {
     public void Bind(Metadata meta)
     {
         foreach (var mod in Modules.Values) {
-            var module = new MetadataModule { CppModule = mod.Module, Namespace = "" };
+            var module = new MetadataModule {
+                CppModule = mod.Module, Namespace = "",
+                ResolveRecord = name => _types.StateValue(mod, name)
+            };
             foreach (var fn in _types.Visible(mod).Where(d => d.Kind == "function")) {
                 var export = new MetadataModuleExport {
                     Kind = "command", Cpp = fn.Namespace + "::" + fn.Name,
@@ -145,6 +148,14 @@ internal sealed class NativeProject {
                     Params = fn.Args.Select(p => (p.Name, _types.ScriptType(p.Type) ?? "unknown")).ToList(),
                     RequiredArgs = fn.Args.Count(p => !p.Optional)
                 };
+                if (_types.State(mod, fn) is { } state) {
+                    export.Kind = "state";
+                    export.StateType = state;
+                    export.Writable = !fn.Readonly;
+                } else if (CodeGen.CppTypes.Factory(mod, fn) is { } factory) {
+                    export.Kind = "component";
+                    export.Factory = factory;
+                }
                 if (fn.CopyPreview) {
                     export.PreviewActions = [new MetadataModuleAction { Type = "copyText", Value = "arg0" }];
                 }

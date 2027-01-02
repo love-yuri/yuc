@@ -423,7 +423,7 @@ public sealed class Compiler {
         var imports = new List<string>();
         var seenImports = new HashSet<string>();
         foreach (var component in analyzer.Output.LocalComponents.Values) {
-            if (seenImports.Add(component.SourceFile)) {
+            if (component.NativeModule is null && seenImports.Add(component.SourceFile)) {
                 imports.Add(component.SourceFile);
             }
         }
@@ -471,7 +471,7 @@ public sealed class Compiler {
             Imports = imports,
             NativeBindings = string.Join("\n", analyzer.Output.AppImports.Values.SelectMany(import =>
                 import.Info.Overloads.Prepend(import.Info).Select(e =>
-                    $"{_meta.Modules[import.Module].CppModule}:{e.Cpp}:{e.Returns}:{string.Join(",", e.Params ?? [])}:{e.RequiredArgs}"))),
+                    $"{_meta.Modules[import.Module].CppModule}:{e.Cpp}:{e.Kind}:{e.StateType?.Name}:{e.StateType?.Element?.Name}:{e.Writable}:{e.Returns}:{string.Join(",", e.Params ?? [])}:{e.RequiredArgs}"))),
             TextFiles = analyzer.Output.TextFiles,
             SourceFile = absFile
         };

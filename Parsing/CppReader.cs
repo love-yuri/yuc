@@ -16,6 +16,7 @@ internal sealed class CppDecl {
     public string Type { get; set; } = "";
     public bool Static { get; set; }
     public bool Readonly { get; set; }
+    public bool Reference { get; set; }
     public bool CopyPreview { get; set; }
     public List<CppArg> Args { get; set; } = [];
     public List<CppDecl> Members { get; set; } = [];
@@ -309,6 +310,11 @@ internal sealed class CppReader {
                 decl.Args = Arguments(open, close);
                 int arrow = _tokens.IndexOf("->", close + 1, Math.Max(0, stop - close - 1));
                 if (arrow >= 0) decl.Type = TypeText(arrow + 1, stop);
+                // 只有左值引用才能安全地作为响应式状态，按值返回的临时属性不能绑定。
+                int begin = arrow >= 0 ? arrow + 1 : head;
+                int finish = arrow >= 0 ? stop : last - 1;
+                decl.Reference = At(finish - 1) == "&" && At(finish - 2) != "&";
+                decl.Readonly = _tokens.IndexOf("const", begin, finish - begin) >= 0;
                 // 构造函数的花括号初始化列表后才是真正的函数体。
                 if (body && symbol == owner?.Name && _tokens.IndexOf(":", close, stop - close) >= 0) {
                     while (i < end && At(i) is "," or "{") {

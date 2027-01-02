@@ -37,6 +37,8 @@ public sealed class MetadataModuleAction {
 }
 
 public sealed class MetadataModuleExport {
+    public Ir.TsType? StateType;
+    public Ir.ComponentRefInfo? Factory;
     public int RequiredArgs;
     public List<MetadataModuleExport> Overloads = new();
     public string? Cpp;
@@ -52,6 +54,7 @@ public sealed class MetadataModuleExport {
 }
 
 public sealed class MetadataModule {
+    internal Func<string, Ir.TsType?>? ResolveRecord;
     public string CppModule = "";
     public string? Description;
     public Dictionary<string, MetadataModuleExport> Exports = new();

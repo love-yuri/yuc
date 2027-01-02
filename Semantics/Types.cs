@@ -54,6 +54,10 @@ public static class TypeOps {
 
     private static bool IsObjectAssignable(TsType actual, TsType expected)
     {
+        // 两个 C++ 结构体即使字段相同也不能隐式互换。
+        if (actual.Source == "cpp" || expected.Source == "cpp") {
+            return actual.Source == expected.Source && actual.Name == expected.Name;
+        }
         var actualFields = actual.Fields ?? new Dictionary<string, TsType>();
         var expectedFields = expected.Fields ?? new Dictionary<string, TsType>();
         foreach ((string key, var expectedField) in expectedFields) {

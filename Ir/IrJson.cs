@@ -513,6 +513,7 @@ public static class IrJson {
             obj["direction"] = node.Direction;
         }
 
+        if (node.ComponentKey is not null) obj["key"] = SerializeExpr(node.ComponentKey);
         if (node.Show is not null) {
             obj["show"] = SerializeExpr(node.Show);
         }
