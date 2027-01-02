@@ -77,10 +77,10 @@ public static class Cli {
                用法：
                  yuc check <file.vue...> [--root dir] [--metadata file] [--shorthand]
                  yuc types [--out <dir>] [--metadata file] [--check]
-                 yuc build <file.vue...> [--out <dir>] [--root dir] [--single] [--depfile file]
+                 yuc build <file.vue...> [--out <dir>] [--root dir] [--single] [--no-main] [--depfile file]
                  yuc ir <file.vue...> [--out file.json] [--root dir]
-                 yuc plan <file.vue...> [--out <dir>] [--root dir]
-                 yuc watch <file.vue...> [--preview] [--out dir] [--root dir] [--port n]
+                 yuc plan <file.vue...> [--out <dir>] [--root dir] [--no-main]
+                 yuc watch <file.vue...> [--preview] [--out dir] [--root dir] [--no-main] [--port n]
                  yuc snapshot <file.vue...> --out <file.png> [--root dir] [--component id]
                      [--state normal|hover|active|disabled] [--states s1,s2,...] [--time-ms ms]
                      [--width n] [--height n] [--dump-tree] [--list-components] [--preview exe]
@@ -89,7 +89,8 @@ public static class Cli {
                说明：
                  check       校验单文件组件、导入组件与样式，失败时返回非零状态；--shorthand 仅启用 void 函数声明写法
                  types       从 C++ 源码生成模块声明，框架另生成 Vue 类型和 Web Types，--check 只检查是否同步
-                 build       生成 C++23 模块（.cppm）和 manifest.json；内容未变时保留文件时间戳
+                 build       生成 C++23 模块和 manifest.json；显式传入 app.vue 时同时生成 main.cpp
+                             --no-main 或 --single 跳过入口生成，内容未变时保留文件时间戳
                  ir          输出经过校验的共享 UI IR（JSON），供预览器读取
                  plan        以 JSON 输出生成文件与依赖，供 CMake 配置阶段使用
                  watch       监听源文件变化并增量重建；--preview 时连接或启动 yuri-ui-preview
@@ -304,6 +305,7 @@ public static class Cli {
 
         bool single = args.Flags.Contains("single");
         var emitBlocks = single ? entryBlocks : allBlocks;
+        var main = MainGenerator.Resolve(args, compiler, outDir);
         var views = new ViewCache(outDir, files, allBlocks, meta, ResolveMetadataPathFor(args), args.Flags.Contains("shorthand"), single);
         int generated = 0;
         var emittedOutputs = new List<string>();
@@ -323,6 +325,11 @@ public static class Cli {
             });
         }
 
+        if (main is not null) {
+            main.Write();
+            emittedOutputs.Add(main.Output);
+        }
+
         views.Save();
         var manifest = new JsonObject {
             ["formatVersion"] = 1,
@@ -333,6 +340,10 @@ public static class Cli {
             ["textFiles"] = new JsonArray(allBlocks.SelectMany(b => b.TextFiles).Concat(meta.ExtraFiles).Distinct()
                 .Select(path => (JsonNode?)JsonValue.Create(path)).ToArray())
         };
+
+        if (main is not null) {
+            manifest["main"] = main.Output;
+        }
 
         WriteIfChanged(Path.Combine(outDir, "manifest.json"), IrJson.ToPretty(manifest));
 
@@ -362,7 +373,8 @@ public static class Cli {
             WriteIfChanged(Path.GetFullPath(depfile, cwd), line);
         }
 
-        stdout.WriteLine($"生成 {generated}/{emitBlocks.Count} 个视图模块，解析 {native.Parsed} 个 C++ 文件，输出到 {Compiler.ToPosixPath(outDir)}");
+        string entryInfo = main is null ? "" : "，入口 main.cpp";
+        stdout.WriteLine($"生成 {generated}/{emitBlocks.Count} 个视图模块{entryInfo}，解析 {native.Parsed} 个 C++ 文件，输出到 {Compiler.ToPosixPath(outDir)}");
         return 0;
     }
 
@@ -718,6 +730,10 @@ public static class Cli {
                 (JsonNode?)JsonValue.Create(Path.Combine(meta.Native.TypeDirectory, m.FileName))).ToArray()),
             ["modules"] = modules
         };
+
+        if (MainGenerator.Resolve(args, compiler, outDir) is { } main) {
+            plan["main"] = main.Output;
+        }
 
         stdout.Write(IrJson.ToPretty(plan));
         return 0;

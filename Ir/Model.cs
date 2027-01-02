@@ -601,6 +601,7 @@ public sealed class IrStyleRule {
 }
 
 public sealed class IrBlock {
+    internal AppOptions? App;
     internal string NativeBindings = "";
     public string ClassName = "";
     public List<EmitDecl> Emits = new();

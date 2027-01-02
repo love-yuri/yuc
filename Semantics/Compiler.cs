@@ -336,8 +336,23 @@ public sealed class Compiler {
             return null;
         }
 
+        AppOptions? app = null;
         PreviewData? preview = null;
         foreach (var block in descriptor.CustomBlocks) {
+            if (block.Tag == "app") {
+                try {
+                    if (!IsAppFile(absFile) || app is not null || block.Lang != "json") {
+                        throw new JsonException("只有 app.vue 可以声明一个 <app lang=\"json\"> 块");
+                    }
+
+                    app = ParseApp(block.Content);
+                } catch (JsonException ex) {
+                    ReportAtOffsets(block.BlockStart, block.BlockEnd, $"应用入口配置无效：{ex.Message}", null, "INVALID_APP");
+                }
+
+                continue;
+            }
+
             if (block.Tag != "preview") {
                 continue;
             }
@@ -404,6 +419,7 @@ public sealed class Compiler {
             Functions = analyzer.Output.Functions,
             Root = root,
             StyleRules = styleRules,
+            App = app,
             Preview = preview,
             Imports = imports,
             NativeBindings = string.Join("\n", analyzer.Output.AppImports.Values.SelectMany(import =>
@@ -450,6 +466,38 @@ public sealed class Compiler {
             Props = child.Props,
             Emits = child.Emits
         };
+    }
+
+    internal static bool IsAppFile(string path) =>
+        Path.GetFileName(path).Equals("app.vue", StringComparison.OrdinalIgnoreCase);
+
+    /** 只允许模块名和限定类型名出现在生成的 import、构造和服务调用中。 */
+    private static AppOptions ParseApp(string content)
+    {
+        static bool Identifier(string name) =>
+            Regex.IsMatch(name, @"\A[A-Za-z_][A-Za-z_0-9]*\z") && !CppKeywords.Contains(name);
+
+        var app = JsonSerializer.Deserialize(content, AppJson.Default.AppOptions)
+            ?? throw new JsonException("app 必须是 JSON 对象");
+        if (app.Width is <= 0 || app.Height is <= 0) {
+            throw new JsonException("width 和 height 必须是正整数");
+        }
+
+        if (app.Window is not null && (app.Width is not null || app.Height is not null || app.Title is not null)) {
+            throw new JsonException("自定义窗口由原生构造函数设置标题和尺寸");
+        }
+
+        foreach (var item in app.NativeTypes()) {
+            if (item is null || !item.Module.Split('.').All(Identifier) || !item.Type.Split("::").All(Identifier)) {
+                throw new JsonException("window 和 services 需要有效的 C++ 模块名 module 和类型名 type");
+            }
+        }
+
+        if (app.Services.DistinctBy(service => service.Type).Count() != app.Services.Count) {
+            throw new JsonException("services 不能重复注册同一类型");
+        }
+
+        return app;
     }
 
     private PreviewData? ParsePreview(

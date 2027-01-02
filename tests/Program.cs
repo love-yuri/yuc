@@ -40,6 +40,99 @@ public static class Program
                 Require(snapshot.Options["preview"] == "preview.exe", "快照参数解析错误");
                 return Task.CompletedTask;
             });
+            await Test("app.vue 生成普通入口并同步 plan、manifest、depfile，跳过传递导入", async () =>
+            {
+                var dir = TempDir();
+                try {
+                    WriteFile(dir, "src/app.vue", """
+                        <app lang="json">{ "title": "测试\"窗口", "width": 800, "height": 600 }</app>
+                        <template><VBox/></template>
+                        """);
+                    WriteFile(dir, "src/page.vue", """
+                        <script setup lang="ts">import App from './app.vue'</script>
+                        <template><App/></template>
+                        """);
+                    var page = await Run(["build", "src/page.vue", "--out", "gen"], dir);
+                    var main = Path.Combine(dir, "gen", "main.cpp");
+                    Require(page.Code == 0 && !File.Exists(main), page.Stderr);
+                    string[] args = ["src/app.vue", "--out", "gen"];
+                    var plan = await Run(["plan", ..args], dir);
+                    Require(plan.Code == 0 && JsonNode.Parse(plan.Stdout)!["main"]!.GetValue<string>() == main &&
+                            !File.Exists(main), plan.Stderr);
+                    var build = await Run(["build", ..args, "--depfile", "app.d"], dir);
+                    Require(build.Code == 0, build.Stderr);
+                    var cpp = File.ReadAllText(main);
+                    Require(cpp.Contains("import yuri.views.src.app;") &&
+                            cpp.Contains("window(800, 600, \"测试\\\"窗口\")") &&
+                            cpp.Contains("yuri::views::src::app::create_app()"), cpp);
+                    var manifest = JsonNode.Parse(File.ReadAllText(Path.Combine(dir, "gen", "manifest.json")))!;
+                    Require(manifest["main"]!.GetValue<string>() == main && manifest["modules"]!.AsArray().Count == 1 &&
+                            File.ReadAllText(Path.Combine(dir, "app.d")).Contains("main.cpp"), manifest.ToString());
+                    File.SetLastWriteTimeUtc(main, DateTime.UtcNow.AddMinutes(-1));
+                    var stamp = File.GetLastWriteTimeUtc(main);
+                    build = await Run(["build", ..args], dir);
+                    Require(build.Code == 0 && stamp == File.GetLastWriteTimeUtc(main), "重复构建改写了入口");
+                    File.WriteAllText(main, "// 用户入口");
+                    Require((await Run(["build", ..args], dir)).Code != 0 && File.ReadAllText(main) == "// 用户入口",
+                        "不能覆盖手写入口");
+                    foreach (string flag in new[] { "--no-main", "--single" }) {
+                        var skip = await Run(["build", ..args, flag], dir);
+                        Require(skip.Code == 0 && File.ReadAllText(main) == "// 用户入口", skip.Stderr);
+                    }
+                } finally { Cleanup(dir); }
+            });
+            await Test("不带配置的 App.vue 使用默认窗口，多个应用不能写入同一入口", async () =>
+            {
+                var dir = TempDir();
+                try {
+                    WriteFile(dir, "App.vue", "<template><VBox/></template>");
+                    WriteFile(dir, "other/app.vue", "<template><VBox/></template>");
+                    var build = await Run(["build", "App.vue", "--out", "gen"], dir);
+                    Require(build.Code == 0, build.Stderr);
+                    var main = Path.Combine(dir, "gen", "main.cpp");
+                    var cpp = File.ReadAllText(main);
+                    Require(cpp.Contains("window(720, 480, \"App\")") && cpp.Contains("yuri::views::App::create_app()"), cpp);
+                    build = await Run(["build", "App.vue", "other/app.vue", "--out", "gen"], dir);
+                    Require(build.Code == 1 && build.Stderr.Contains("--no-main") && File.ReadAllText(main) == cpp, build.Stderr);
+                } finally { Cleanup(dir); }
+            });
+            await Test("自定义窗口接管挂载，服务按逆序释放，错误配置在 check 阶段报告", async () =>
+            {
+                var dir = TempDir();
+                try {
+                    WriteFile(dir, "app.vue", """
+                        <app lang="json">
+                        {
+                          "window": { "module": "shell", "type": "MainWindow" },
+                          "services": [
+                            { "module": "store.data", "type": "store::Cache" },
+                            { "module": "store.data", "type": "store::Model" }
+                          ]
+                        }
+                        </app>
+                        <template><VBox/></template>
+                        """);
+                    var build = await Run(["build", "app.vue", "--out", "gen"], dir);
+                    Require(build.Code == 0, build.Stderr);
+                    var cpp = File.ReadAllText(Path.Combine(dir, "gen", "main.cpp"));
+                    Require(!cpp.Contains("mount_into") && cpp.Split("import store.data;").Length == 2, cpp);
+                    int position = -1;
+                    foreach (string part in new[] { "import shell;", "new store::Cache()", "new store::Model()",
+                                 "MainWindow window;", "window.show();", "app.run();", "}",
+                                 "remove_service<store::Model>()", "remove_service<store::Cache>()" }) {
+                        position = cpp.IndexOf(part, position + 1, StringComparison.Ordinal);
+                        Require(position >= 0, cpp);
+                    }
+
+                    foreach (var json in new[] { """{"width":0}""", """{"widht":2}""", """{"services":[null]}""",
+                                 """{"window":{"module":"bad;","type":"X"}}""",
+                                 """{"services":[{"module":"m","type":"T"},{"module":"m","type":"T"}]}""" }) {
+                        WriteFile(dir, "app.vue", $"<app lang=\"json\">{json}</app><template><VBox/></template>");
+                        var check = await Run(["check", "app.vue"], dir);
+                        Require(check.Code == 1 && check.Stderr.Contains("INVALID_APP"), json + check.Stderr);
+                    }
+                } finally { Cleanup(dir); }
+            });
             await Test("示例组件通过检查", async () =>
             {
                 var r = await Run(["check", "examples/app.vue", "examples/counter.vue", "examples/example.vue", "examples/song_item.vue",
@@ -1011,7 +1104,7 @@ public static class Program
                     Require(!r.Stdout.Contains(previewBuild) && r.Stdout.Contains("PATH"), r.Stdout);
                     Require(File.Exists(Path.Combine(project, "CMakeLists.txt")), "缺少 CMakeLists.txt");
                     Require(File.Exists(Path.Combine(project, "src", "app.vue")), "缺少 src/app.vue");
-                    Require(File.Exists(Path.Combine(project, "src", "main.cpp")), "缺少 src/main.cpp");
+                    Require(!File.Exists(Path.Combine(project, "src", "main.cpp")), "新项目应由 app.vue 生成入口");
                     Require(File.Exists(Path.Combine(project, "tsconfig.json")), "缺少 tsconfig.json");
                     Require(File.Exists(Path.Combine(project, "package.json")), "缺少 package.json");
                     Require(!File.Exists(Path.Combine(project, "generated", "types", "yuri-ui.d.ts")), "yuri-ui.d.ts 不应生成到 generated 目录");
@@ -1021,6 +1114,7 @@ public static class Program
                     var projectPackage = JsonNode.Parse(File.ReadAllText(Path.Combine(project, "package.json")))!;
                     Require(projectPackage["web-types"]!.GetValue<string>() == "./third_party/yuri-ui/web-types.json", projectPackage.ToJsonString());
                     var cmake = File.ReadAllText(Path.Combine(project, "CMakeLists.txt"));
+                    Require(cmake.Contains("yuri_add_views(radio\n  MAIN\n") && !cmake.Contains("src/main.cpp"), cmake);
                     Require(cmake.Contains("third_party/yuri-ui") && !cmake.Contains("libs/yuri-ui"), cmake);
                     Require(cmake.Contains("include(\"${YURI_SOURCE_DIR}/cmake/yuri-ui-views.cmake\")"), cmake);
                     Require(cmake.Contains("EXISTS \"${YURI_SOURCE_DIR}/preview/CMakeLists.txt\""), cmake);
@@ -1072,6 +1166,10 @@ public static class Program
                     try {
                         var check = await Run(["check", "src/app.vue"], project);
                         Require(check.Code == 0, check.Stderr);
+                        var entry = await Run(["build", "src/app.vue", "--root", "src"], project);
+                        Require(entry.Code == 0, entry.Stderr);
+                        var main = File.ReadAllText(Path.Combine(project, "generated", "cppm", "main.cpp"));
+                        Require(main.Contains("window(720, 480, \"radio\")") && main.Contains("import yuri.views.app;"), main);
                         // 用户编辑的 tsconfig 在 types 后保留并提示差异
                         var tsconfig = Path.Combine(project, "tsconfig.json");
                         File.WriteAllText(tsconfig,

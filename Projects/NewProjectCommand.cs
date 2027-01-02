@@ -464,7 +464,7 @@ public static class NewProjectCommand {
             "\n" +
             "add_subdirectory(\"${YURI_SOURCE_DIR}\" yuri-ui EXCLUDE_FROM_ALL)\n" +
             "\n" +
-            $"add_executable({name} src/main.cpp)\n" +
+            $"add_executable({name})\n" +
             "file(GLOB_RECURSE app_modules CONFIGURE_DEPENDS src/*.cppm)\n" +
             "list(FILTER app_modules EXCLUDE REGEX \"/generated/\")\n" +
             "if(app_modules)\n" +
@@ -478,6 +478,7 @@ public static class NewProjectCommand {
             "endif()\n" +
             "\n" +
             $"yuri_add_views({name}\n" +
+            "  MAIN\n" +
             "  FILES src/app.vue\n" +
             "  ROOT \"${CMAKE_CURRENT_SOURCE_DIR}/src\"\n" +
             "  METADATA \"${YURI_SOURCE_DIR}/metadata/yuri-ui.json\"\n" +
@@ -487,29 +488,12 @@ public static class NewProjectCommand {
         Write(".gitignore", "build/\nbuild-*/\n*.user\n.vs/\n.idea/\n.cache/\ngenerated/\n");
         Write("tsconfig.json", TypesTsconfigSupport.DefaultTsconfig(false, frameworkRel));
         Write("package.json", BuildProjectPackageJson(name, frameworkRel));
-        Write("src/main.cpp",
-            "import yuri.ui;\n" +
-            "import yuri.application;\n" +
-            "import yuri.views.app;\n" +
-            "\n" +
-            "using namespace yuri;\n" +
-            "\n" +
-            "/** 打开应用窗口并挂载生成的根组件。 */\n" +
-            "void run_app(const Application &app) {\n" +
-            $"  ui::Window window(720, 480, \"{EscapeCppString(name)}\");\n" +
-            "  window.content().set_layout(new ui::layout::LayersLayout());\n" +
-            "  ui::dsl::mount_into(window.content(), views::app::create_app());\n" +
-            "  window.show();\n" +
-            "  app.run();\n" +
-            "}\n" +
-            "\n" +
-            "int main() {\n" +
-            "  Application::create(run_app);\n" +
-            "  return 0;\n" +
-            "}\n"
-        );
 
         Write("src/app.vue",
+            "<app lang=\"json\">\n" +
+            $"{{ \"title\": \"{EscapeJsonString(name)}\" }}\n" +
+            "</app>\n" +
+            "\n" +
             "<script setup lang=\"ts\">\n" +
             "import { ref } from 'yuri-ui';\n" +
             "\n" +
@@ -560,11 +544,6 @@ public static class NewProjectCommand {
         };
 
         return IrJson.ToPretty(obj);
-    }
-
-    private static string EscapeCppString(string value)
-    {
-        return value.Replace("\\", "\\\\").Replace("\"", "\\\"");
     }
 
     private static string EscapeJsonString(string value)

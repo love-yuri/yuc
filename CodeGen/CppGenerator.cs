@@ -7,6 +7,26 @@ using Yuc.Semantics;
 namespace Yuc.CodeGen;
 
 public static class CppGenerator {
+    internal const string GeneratedHeader = "// 本文件由 yuc 自动生成，请勿手动修改。";
+
+    internal static string CppString(string value)
+    {
+        var sb = new StringBuilder("\"");
+        foreach (char ch in value) {
+            switch (ch) {
+                case '\\': sb.Append("\\\\"); break;
+                case '"': sb.Append("\\\""); break;
+                case '\n': sb.Append("\\n"); break;
+                case '\r': sb.Append("\\r"); break;
+                case '\t': sb.Append("\\t"); break;
+                default: sb.Append(ch); break;
+            }
+        }
+
+        sb.Append('"');
+        return sb.ToString();
+    }
+
     public static string GenerateModule(IrBlock block, Metadata meta)
     {
         return new Generator(block, meta).GenerateModule();
@@ -136,24 +156,6 @@ public static class CppGenerator {
 
             string s = TypeOps.FormatInvariant(value);
             return s.Contains('.') || s.Contains('e') || s.Contains('E') ? s : s + ".0";
-        }
-
-        private static string CppString(string value)
-        {
-            var sb = new StringBuilder("\"");
-            foreach (char ch in value) {
-                switch (ch) {
-                    case '\\': sb.Append("\\\\"); break;
-                    case '"': sb.Append("\\\""); break;
-                    case '\n': sb.Append("\\n"); break;
-                    case '\r': sb.Append("\\r"); break;
-                    case '\t': sb.Append("\\t"); break;
-                    default: sb.Append(ch); break;
-                }
-            }
-
-            sb.Append('"');
-            return sb.ToString();
         }
 
         private static string CppColor(uint value)
@@ -625,7 +627,7 @@ public static class CppGenerator {
         {
             var b = _block;
             var lines = new List<string>();
-            lines.Add("// 本文件由 yuc 自动生成，请勿手动修改。");
+            lines.Add(GeneratedHeader);
             lines.Add($"// 请修改源文件 {b.Id.ReplaceLineEndings(" ")}。");
             lines.Add("");
             lines.Add($"export module {b.ModuleName};");

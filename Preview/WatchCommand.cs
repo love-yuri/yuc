@@ -263,6 +263,7 @@ public static class WatchCommand {
                 foreach (var block in result.Ir.Blocks.Values) {
                     cache.Generate(block, currentMeta, Cli.OutputFor(outDir, block.Id));
                 }
+                CodeGen.MainGenerator.Resolve(args, result.Compiler, outDir)?.Write();
                 cache.Save();
             }
 

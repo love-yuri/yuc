@@ -51,7 +51,7 @@ yuc create demo
 | --- | --- |
 | `yuc create <name>` | 创建项目 |
 | `yuc check <file.vue>` | 校验组件、样式和导入依赖 |
-| `yuc build <file.vue>` | 生成 C++23 模块和 `manifest.json` |
+| `yuc build <file.vue>` | 生成 C++23 模块和 `manifest.json`，显式传入 `app.vue` 时还会生成 `main.cpp` |
 | `yuc watch <file.vue> [--preview]` | 监听文件变化并增量构建，添加 `--preview` 开启实时预览 |
 | `yuc snapshot <file.vue> --out <file.png>` | 将组件渲染为 PNG 快照 |
 | `yuc types [--check]` | 生成类型声明，添加 `--check` 仅检查声明是否最新 |
@@ -59,6 +59,31 @@ yuc create demo
 | `yuc plan <file.vue>` | 输出供 CMake 使用的生成文件列表和依赖关系 |
 
 运行 `yuc --help` 查看完整参数。
+
+## 应用入口
+
+`yuc create` 生成的项目以 `src/app.vue` 为入口。执行 `yuc build src/app.vue --root src` 时，YUC 在 `generated/cppm/` 中生成 `app.cppm` 和 `main.cpp`。普通窗口会自动挂载根组件，默认尺寸为 720 × 480。可在 `app.vue` 中添加独立于 `<preview>` 的可选配置。
+
+```vue
+<app lang="json">
+{ "title": "示例", "width": 960, "height": 640 }
+</app>
+```
+
+使用原生窗口时，将上面的配置换成下面的形式。无参构造的窗口负责设置尺寸、标题并挂载视图。YUC 按声明顺序注册单例服务，在窗口销毁后逆序移除。每项的 `module` 指向 C++ 模块，`type` 是该模块导出的限定类型名。
+
+```vue
+<app lang="json">
+{
+  "window": { "module": "main_window", "type": "MainWindow" },
+  "services": [
+    { "module": "demo.store", "type": "demo::Store" }
+  ]
+}
+</app>
+```
+
+在支持 `MAIN` 的 Yuri UI 中，`yuri_add_views(demo MAIN FILES src/app.vue ROOT "${CMAKE_CURRENT_SOURCE_DIR}/src")` 将入口作为普通 C++ 源文件链接。已有手写入口的目标可省略 `MAIN`。直接运行命令时，`build`、`plan` 和写入源码的 `watch` 都识别 `--no-main`。使用 `--single` 或仅间接导入 `app.vue` 时也会跳过入口。生成入口时，清单与 `plan` 的 `main` 字段记录输出路径，`modules` 仅包含视图模块。
 
 ## Vue 语法与示例
 
