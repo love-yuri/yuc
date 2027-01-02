@@ -5,7 +5,7 @@
 
 ## 快速开始
 
-1. 从 [Releases](https://github.com/love-yuri/yuc/releases) 下载 `yuc.exe`。
+1. 从 [最新 Release](https://github.com/love-yuri/yuc/releases/latest) 下载 Windows x64 版 [yuc.exe](https://github.com/love-yuri/yuc/releases/latest/download/yuc.exe)。
 2. 将 `yuc.exe` 所在目录加入系统 `PATH`，也可以在该目录下用 `./yuc.exe` 代替 `yuc`。
 3. 在 PowerShell 中创建项目、构建应用并启动预览。请先准备好 Git、CMake 4.0+、Ninja、vcpkg 和支持 C++23 模块的编译器。
 
@@ -39,11 +39,28 @@ yuc create demo
 
 ## 构建与发布
 
-从源码构建 yuc 需要 .NET 11 SDK。在仓库根目录运行以下脚本即可生成 `publish/yuc.exe`。
+在 Windows 上从源码构建需要 .NET 11 SDK 和 Visual Studio 的“使用 C++ 的桌面开发”工作负载。在仓库根目录运行以下脚本即可生成 Release 配置的 Windows x64 Native AOT 可执行文件 `publish/yuc.exe` 和 `publish/LICENSE`。
 
 ```powershell
 ./publish-aot.bat
 ```
+
+### 一键发布到 GitHub
+
+维护者提交改动后，双击 [tools/release.bat](tools/release.bat) 即可构建并发布。请先准备 Python 3.10+、Git 和指向 GitHub 的 `origin`，确认当前分支可以推送。使用已登录的 GitHub CLI，或设置具有仓库 Contents 写权限的 `GH_TOKEN` 或 `GITHUB_TOKEN`。
+
+| 在仓库根目录运行 | 行为 |
+| --- | --- |
+| `./tools/release.bat --preview` | 读取远端标签，打印仓库、版本、当前提交和发布说明。忽略未提交的改动，不构建、不推送。 |
+| `./tools/release.bat --local-only` | 调用 `publish-aot.bat`，运行新生成的 `yuc.exe --help`，打印两个文件的路径、字节数和 SHA-256。无需 GitHub 凭据。 |
+| `./tools/release.bat` | 执行上述构建和校验，原子推送当前分支和版本标签。仅将 `yuc.exe` 和 `LICENSE` 上传到草稿，核对大小和 SHA-256 后发布为 Latest，并输出 Release 地址。 |
+| `./tools/release.bat --help` | 查看用法。 |
+
+版本从 `1.0` 开始，按远端最大的两段式数字标签递增，次版本占一位，例如 `1.9` 后是 `2.0`。正式构建将版本写入 exe 的文件属性。发布说明从上个版本以来的 `feat`、`fix`、`perf` 提交标题提取更新，并附完整变更链接。
+
+当前提交已是最新标签时沿用该版本。上传中断后可在同一提交重试，脚本只续传自己创建的草稿，不覆盖已发布的版本。
+
+正式发布要求工作区干净，当前分支包含上次发布的提交。脚本不会自动提交改动。成功返回 0，构建或发布失败时向标准错误输出原因并返回 1，参数错误返回 2。`--preview` 和 `--local-only` 不能同时使用。
 
 ## 命令列表
 
