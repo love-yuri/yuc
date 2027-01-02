@@ -13,7 +13,7 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-FILES = ("yuc.exe", "LICENSE")
+ASSET = "yuc.exe"
 
 
 def git(*args: str) -> str:
@@ -58,37 +58,32 @@ def version_for(remote: str, head: str) -> tuple[str, bool, str | None]:
     return version, False, commit
 
 
-def release_notes(repo: str, version: str, head: str, previous: str | None) -> str:
-    base = f"https://github.com/{repo}"
-    notes = (f"[下载 yuc.exe]({base}/releases/download/{version}/yuc.exe) · Windows x64 Native AOT\n\n"
-             f"[源码 {head[:12]}]({base}/commit/{head}) · [许可证]({base}/blob/{head}/LICENSE)\n")
-    if previous:
-        log = git("log", "--no-merges", "--format=%s", f"{previous}..{head}")
-        changes = re.findall(r"^(?:feat|fix|perf)(?:\([^)\n]+\))?!?: (.+)$", log, re.M)
-        if changes:
-            notes += "\n## 本版更新\n\n" + "".join(f"- {change}\n" for change in changes)
-        notes += f"\n[全部变更]({base}/compare/{previous}...{head})\n"
-    return notes
+def release_notes(repo: str, head: str, previous: str | None) -> str:
+    if not previous:
+        return ""
+    log = git("log", "--no-merges", "--format=%s", f"{previous}..{head}")
+    changes = re.findall(r"^(?:feat|fix|perf)(?:\([^)\n]+\))?!?: (.+)$", log, re.M)
+    compare = f"[全部变更](https://github.com/{repo}/compare/{previous}...{head})\n"
+    if not changes:
+        return compare
+    return "## 本版更新\n\n" + "".join(f"- {change}\n" for change in changes) + "\n" + compare
 
 
-def build(version: str | None = None) -> dict[str, bytes]:
+def build(version: str | None = None) -> bytes:
     # MSBuild 从环境读取 Version，仅正式发布时设置 Windows 文件版本。
     env = dict(os.environ, Version=f"{version}.0") if version else None
     subprocess.run(["cmd", "/d", "/c", "publish-aot.bat"], cwd=ROOT, env=env, check=True)
-    output = ROOT / "publish"
-    subprocess.run([output / "yuc.exe", "--help"], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
-    files = {name: (output / name).read_bytes() for name in FILES}
-    if files["LICENSE"] != (ROOT / "LICENSE").read_bytes():
-        raise RuntimeError("publish/LICENSE 与源码许可证不一致。")
-    for name, data in files.items():
-        if not data:
-            raise RuntimeError(f"构建产物为空：{name}")
-        print(f"[OK] {output / name}  {len(data):,} bytes  SHA256 {hashlib.sha256(data).hexdigest()}")
-    return files
+    exe = ROOT / "publish" / ASSET
+    subprocess.run([exe, "--help"], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+    data = exe.read_bytes()
+    if not data:
+        raise RuntimeError(f"构建产物为空：{exe}")
+    print(f"[OK] {exe}  {len(data):,} bytes  SHA256 {hashlib.sha256(data).hexdigest()}")
+    return data
 
 
-def matches_asset(asset: dict, name: str, data: bytes) -> bool:
-    return (asset["name"] == name and asset["state"] == "uploaded" and asset["size"] == len(data)
+def matches_asset(asset: dict, data: bytes) -> bool:
+    return (asset["name"] == ASSET and asset["state"] == "uploaded" and asset["size"] == len(data)
             and asset.get("digest") == "sha256:" + hashlib.sha256(data).hexdigest())
 
 
@@ -134,14 +129,14 @@ class GitHub:
                 if release["draft"]:
                     if f"<!-- yuc-release:{head} -->" not in (release["body"] or ""):
                         raise RuntimeError(f"已有其他来源的 {version} 草稿，未覆盖。")
-                    if any(asset["name"] not in FILES for asset in release["assets"]):
+                    if any(asset["name"] != ASSET for asset in release["assets"]):
                         raise RuntimeError("草稿中存在额外附件，请先检查草稿。")
                 return release
             if len(releases) < 100:
                 return None
             page += 1
 
-    def publish(self, version: str, head: str, notes: str, files: dict[str, bytes]) -> str:
+    def publish(self, version: str, head: str, notes: str, data: bytes) -> str:
         marker = f"<!-- yuc-release:{head} -->"
         draft = self.find(version, head)
         if not draft:
@@ -149,19 +144,17 @@ class GitHub:
                                  name=f"yuc {version}", body=notes + marker, draft=True)
         if not draft["draft"]:
             raise RuntimeError(f"Release {version} 已存在，未覆盖。")
-        existing = {asset["name"]: asset for asset in draft["assets"]}
+        asset = next(iter(draft["assets"]), None)
         path = f"/{draft['id']}"
-        for name, data in files.items():
-            asset = existing.get(name)
-            if asset and matches_asset(asset, name, data):
-                print(f"[OK] 复用已校验的 {name}")
-                continue
+        if asset and matches_asset(asset, data):
+            print(f"[OK] 复用已校验的 {ASSET}")
+        else:
             if asset:
                 self.request(f"/assets/{asset['id']}", "DELETE")
-            print(f"[UPLOAD] {name}")
-            uploaded = self.request(f"{path}/assets?name={name}", "POST", data=data)
-            if not matches_asset(uploaded, name, data):
-                raise RuntimeError(f"{name} 上传校验失败，已保留草稿，可重新运行。")
+            print(f"[UPLOAD] {ASSET}")
+            uploaded = self.request(f"{path}/assets?name={ASSET}", "POST", data=data)
+            if not matches_asset(uploaded, data):
+                raise RuntimeError(f"{ASSET} 上传校验失败，已保留草稿，可重新运行。")
         result = self.request(path, "PATCH", body=notes, draft=False, make_latest="true")
         if result["draft"] or result["tag_name"] != version:
             raise RuntimeError("GitHub 未确认发布成功。")
@@ -172,7 +165,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(prog="release.bat", description=__doc__, allow_abbrev=False)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--preview", action="store_true", help="读取远端标签，预览当前提交的版本和说明，不构建、不推送")
-    modes.add_argument("--local-only", action="store_true", help="只构建并校验 publish/yuc.exe 和 LICENSE，不发布")
+    modes.add_argument("--local-only", action="store_true", help="只构建并校验 publish/yuc.exe，不发布")
     args = parser.parse_args()
     if args.local_only:
         build()
@@ -181,7 +174,7 @@ def main() -> None:
     head, branch, remote = workspace(preview=args.preview)
     repo = repository(remote)
     version, tagged, previous = version_for(remote, head)
-    notes = release_notes(repo, version, head, previous)
+    notes = release_notes(repo, head, previous)
     print(f"[RELEASE] {repo}  {version}  {head[:12]}" + ("  已有标签" if tagged else ""))
     if args.preview:
         print(notes)
@@ -190,12 +183,12 @@ def main() -> None:
     github = GitHub(repo)
     existing = github.find(version, head)
     if existing and not existing["draft"]:
-        if tagged and any(a["name"] == "yuc.exe" and a["state"] == "uploaded" for a in existing["assets"]):
+        if tagged and any(a["name"] == ASSET and a["state"] == "uploaded" for a in existing["assets"]):
             print(f"[OK] 该提交已发布：{existing['html_url']}")
             return
         raise RuntimeError(f"Release {version} 已存在，未覆盖。")
 
-    files = build(version)
+    data = build(version)
     if workspace() != (head, branch, remote):
         raise RuntimeError("构建期间提交、分支或发布仓库发生变化，已停止发布。")
     if version_for(remote, head) != (version, tagged, previous):
@@ -206,7 +199,7 @@ def main() -> None:
         refs.append(f"{head}:refs/tags/{version}")
     git("push", "--atomic", "--no-follow-tags", "origin", *refs)
     print(f"[OK] 已推送 {branch} 和标签 {version}")
-    print(f"[OK] 已发布 {github.publish(version, head, notes, files)}")
+    print(f"[OK] 已发布 {github.publish(version, head, notes, data)}")
 
 
 if __name__ == "__main__":

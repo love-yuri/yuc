@@ -22,7 +22,7 @@ class ReleaseTests(unittest.TestCase):
         self.patch(sys, "argv", ["release.bat"])
         self.patch(release, "github_token", return_value="test")
         self.api = self.patch(release.GitHub, "request")
-        self.build = self.patch(release, "build", return_value={"yuc.exe": b"exe", "LICENSE": b"license"})
+        self.build = self.patch(release, "build", return_value=b"exe")
         self.patch(release, "repository", return_value="example/yuc")
         release.git("init", "-q", "-b", "main")
         release.git("init", "-q", "--bare", str(remote))
@@ -33,9 +33,8 @@ class ReleaseTests(unittest.TestCase):
         release.git("commit", "-q", "--allow-empty", "-m", "first")
         self.head = release.git("rev-parse", "HEAD")
         self.draft = dict(id=7, tag_name="1.0", draft=True, assets=[], body=f"<!-- yuc-release:{self.head} -->")
-        self.assets = [dict(name=name, state="uploaded", size=len(data),
-                            digest="sha256:" + hashlib.sha256(data).hexdigest())
-                       for name, data in self.build.return_value.items()]
+        self.asset = dict(name="yuc.exe", state="uploaded", size=3,
+                          digest="sha256:" + hashlib.sha256(b"exe").hexdigest())
 
     def patch(self, obj, field, *args, **kwargs):
         change = patch.object(obj, field, *args, **kwargs)
@@ -43,8 +42,8 @@ class ReleaseTests(unittest.TestCase):
         return change.start()
 
     def test_release_and_repeat(self):
-        published = dict(self.draft, draft=False, assets=self.assets, html_url="https://example.com/1.0")
-        self.api.side_effect = [[], [], self.draft, *self.assets, published, [published]]
+        published = dict(self.draft, draft=False, assets=[self.asset], html_url="https://example.com/1.0")
+        self.api.side_effect = [[], [], self.draft, self.asset, published, [published]]
         release.main()
         refs = release.git("ls-remote", "--refs", "origin").splitlines()
         self.assertEqual(refs, [f"{self.head}\trefs/heads/main", f"{self.head}\trefs/tags/1.0"])
@@ -52,27 +51,31 @@ class ReleaseTests(unittest.TestCase):
         self.assertTrue(create["draft"])
         self.assertEqual(create["target_commitish"], self.head)
         self.assertEqual(create["tag_name"], "1.0")
-        self.assertEqual(self.api.call_args_list[3:5], [
+        self.assertEqual(self.api.call_args_list[3:], [
             call("/7/assets?name=yuc.exe", "POST", data=b"exe"),
-            call("/7/assets?name=LICENSE", "POST", data=b"license"),
+            call("/7", "PATCH", body="", draft=False, make_latest="true"),
         ])
-        self.api.assert_called_with("/7", "PATCH", body=create["body"].split("<!--")[0],
-                                    draft=False, make_latest="true")
         release.main()
         self.build.assert_called_once_with("1.0")
 
     def test_retry_after_bad_digest(self):
-        bad = dict(self.assets[1], digest="sha256:wrong", id=8)
-        self.api.side_effect = [[], [], self.draft, self.assets[0], bad]
+        bad = dict(self.asset, digest="sha256:wrong", id=8)
+        self.api.side_effect = [[], [], self.draft, bad]
         with self.assertRaisesRegex(RuntimeError, "校验失败"):
             release.main()
         self.assertNotIn("PATCH", [item.args[-1] for item in self.api.call_args_list])
-        retry = dict(self.draft, assets=[self.assets[0], bad])
-        self.api.side_effect = [[retry], [retry], None, self.assets[1],
+        retry = dict(self.draft, assets=[bad])
+        self.api.side_effect = [[retry], [retry], None, self.asset,
                                 dict(self.draft, draft=False, html_url="https://example.com/1.0")]
         release.main()
         self.api.assert_any_call("/assets/8", "DELETE")
-        self.assertEqual(self.api.call_args_list.count(call("/7/assets?name=yuc.exe", "POST", data=b"exe")), 1)
+        self.assertEqual(self.api.call_args_list.count(call("/7/assets?name=yuc.exe", "POST", data=b"exe")), 2)
+
+    def test_resume_reuses_verified_exe(self):
+        retry = dict(self.draft, assets=[self.asset])
+        self.api.side_effect = [[retry], [retry], dict(retry, draft=False, html_url="https://example.com/1.0")]
+        release.main()
+        self.assertEqual(self.api.call_args_list[2:], [call("/7", "PATCH", body="", draft=False, make_latest="true")])
 
     def test_version_and_preview(self):
         release.git("tag", "-a", "1.9", "-m", "version")
@@ -81,8 +84,9 @@ class ReleaseTests(unittest.TestCase):
         release.git("commit", "-q", "--allow-empty", "-m", "feat(view): next")
         head = release.git("rev-parse", "HEAD")
         self.assertEqual(release.version_for("origin", head), ("2.0", False, self.head))
-        notes = release.release_notes("example/yuc", "2.0", head, self.head)
-        self.assertIn("- next\n", notes)
+        notes = release.release_notes("example/yuc", head, self.head)
+        self.assertEqual(notes, "## 本版更新\n\n- next\n\n"
+                         f"[全部变更](https://github.com/example/yuc/compare/{self.head}...{head})\n")
         sys.argv.append("--preview")
         release.main()
         self.build.assert_not_called()

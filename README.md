@@ -52,8 +52,8 @@ yuc create demo
 | 在仓库根目录运行 | 行为 |
 | --- | --- |
 | `./tools/release.bat --preview` | 读取远端标签，打印仓库、版本、当前提交和发布说明。忽略未提交的改动，不构建、不推送。 |
-| `./tools/release.bat --local-only` | 调用 `publish-aot.bat`，运行新生成的 `yuc.exe --help`，打印两个文件的路径、字节数和 SHA-256。无需 GitHub 凭据。 |
-| `./tools/release.bat` | 执行上述构建和校验，原子推送当前分支和版本标签。仅将 `yuc.exe` 和 `LICENSE` 上传到草稿，核对大小和 SHA-256 后发布为 Latest，并输出 Release 地址。 |
+| `./tools/release.bat --local-only` | 调用 `publish-aot.bat`，运行新生成的 `yuc.exe --help`，打印可执行文件的路径、字节数和 SHA-256。无需 GitHub 凭据。 |
+| `./tools/release.bat` | 执行上述构建和校验，原子推送当前分支和版本标签。只上传 `yuc.exe`，核对大小和 SHA-256 后发布为 Latest，并输出 Release 地址。 |
 | `./tools/release.bat --help` | 查看用法。 |
 
 版本从 `1.0` 开始，按远端最大的两段式数字标签递增，次版本占一位，例如 `1.9` 后是 `2.0`。正式构建将版本写入 exe 的文件属性。发布说明从上个版本以来的 `feat`、`fix`、`perf` 提交标题提取更新，并附完整变更链接。
