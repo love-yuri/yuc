@@ -441,6 +441,14 @@ public static class NewProjectCommand {
         Write("CMakeLists.txt",
             "cmake_minimum_required(VERSION 4.0)\n" +
             "\n" +
+            "# 在 project() 初始化 MSVC 的默认 Debug 配置之前设置构建类型。\n" +
+            "get_property(is_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)\n" +
+            "if(NOT is_multi_config AND NOT DEFINED ENV{CMAKE_BUILD_TYPE})\n" +
+            "  if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)\n" +
+            "    set(CMAKE_BUILD_TYPE Release CACHE STRING \"Build type\" FORCE)\n" +
+            "  endif()\n" +
+            "endif()\n" +
+            "\n" +
             "# 禁用import std的dev提示\n" +
             "if(COMMAND cmake_diagnostic)\n" +
             "  cmake_diagnostic(SET CMD_EXPERIMENTAL IGNORE)\n" +

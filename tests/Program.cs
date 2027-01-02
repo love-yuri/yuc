@@ -1026,7 +1026,13 @@ public static class Program
                     Require(cmake.Contains("EXISTS \"${YURI_SOURCE_DIR}/preview/CMakeLists.txt\""), cmake);
                     Require(cmake.Contains("add_subdirectory(\"${YURI_SOURCE_DIR}/preview\" preview EXCLUDE_FROM_ALL)"), cmake);
                     Require(cmake.Contains("cmake_diagnostic(SET CMD_EXPERIMENTAL IGNORE)"), cmake);
-                    Require(cmake.Contains("\n\nproject("), cmake);
+                    int projectIndex = cmake.IndexOf("\n\nproject(", StringComparison.Ordinal);
+                    Require(projectIndex >= 0, cmake);
+                    var beforeProject = cmake[..projectIndex];
+                    Require(beforeProject.Contains("GENERATOR_IS_MULTI_CONFIG") &&
+                            beforeProject.Contains("if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)") &&
+                            beforeProject.Contains("set(CMAKE_BUILD_TYPE Release CACHE STRING \"Build type\" FORCE)"),
+                        "单配置生成器未指定构建类型时应在 project() 前默认使用 Release");
                     Require(!cmake.Contains("OUTPUT_DIRECTORY"), "默认应生成到源码目录的 generated/，不应覆盖到构建目录");
                     var gitignore = File.ReadAllText(Path.Combine(project, ".gitignore"));
                     Require(gitignore.Contains("generated/"), gitignore);
