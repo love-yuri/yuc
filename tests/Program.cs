@@ -981,6 +981,26 @@ public static class Program
                     // 未提交文件也应被本地工作区复制包含
                     File.WriteAllText(Path.Combine(fixture, "uncommitted-marker.txt"), "working tree", new UTF8Encoding(false));
 
+                    var previousRoot = Environment.GetEnvironmentVariable("YURI_UI_ROOT");
+                    try {
+                        Environment.SetEnvironmentVariable("YURI_UI_ROOT", fixture);
+                        var linked = await Run(["create", "shared"], dir);
+                        var dependency = Path.Combine(dir, "shared", "libs", "yuri-ui");
+                        Require(linked.Code == 0 && linked.Stdout.Contains($"依赖目录：libs/yuri-ui（链接 -> {fixture}）") &&
+                            (File.GetAttributes(dependency) & FileAttributes.ReparsePoint) != 0 &&
+                            File.ReadAllText(Path.Combine(dependency, "uncommitted-marker.txt")) == "working tree",
+                            linked.Stdout + linked.Stderr);
+                        Environment.SetEnvironmentVariable("YURI_UI_ROOT", Path.Combine(dir, "missing"));
+                        var invalid = await Run(["create", "missing_sdk"], dir);
+                        Require(invalid.Code == 1 && invalid.Stderr.Contains("YURI_UI_ROOT") &&
+                            !Directory.Exists(Path.Combine(dir, "missing_sdk")), invalid.Stderr);
+                        var overridden = await Run(["create", "custom", "--repo", fixture, "--ref", head], dir);
+                        Require(overridden.Code == 0 && !File.Exists(Path.Combine(dir, "custom", "libs", "yuri-ui",
+                            "uncommitted-marker.txt")), overridden.Stderr);
+                    } finally {
+                        Environment.SetEnvironmentVariable("YURI_UI_ROOT", previousRoot);
+                    }
+
                     var project = Path.Combine(dir, "third party project");
                     var r = await Run(["create", "radio", "--output", project, "--libs-dir", "third_party", "--repo", fixture], dir);
                     Require(r.Code == 0, r.Stdout + r.Stderr);
@@ -1230,7 +1250,8 @@ function reset(): void {
 
         private static string FindRepoRoot()
         {
-            var env = Environment.GetEnvironmentVariable("PIXEL_JOURNEY_ROOT");
+            var env = Environment.GetEnvironmentVariable("YURI_UI_ROOT") ??
+                      Environment.GetEnvironmentVariable("PIXEL_JOURNEY_ROOT");
             if (!string.IsNullOrEmpty(env) && IsFrameworkRoot(env)) return Path.GetFullPath(env);
             foreach (var start in new[] { AppContext.BaseDirectory, Environment.CurrentDirectory })
             {
@@ -1240,12 +1261,14 @@ function reset(): void {
                     if (IsFrameworkRoot(dir.FullName)) {
                         return dir.FullName;
                     }
-                    var sibling = Path.Combine(dir.FullName, "pixel-journey");
-                    if (IsFrameworkRoot(sibling)) return sibling;
+                    foreach (var name in new[] { "yuri-ui", "pixel-journey" }) {
+                        var sibling = Path.Combine(dir.FullName, name);
+                        if (IsFrameworkRoot(sibling)) return sibling;
+                    }
                     dir = dir.Parent;
                 }
             }
-            throw new Exception("找不到 pixel-journey 仓库根目录，可设置 PIXEL_JOURNEY_ROOT");
+            throw new Exception("找不到 yuri-ui 框架根目录，可设置 YURI_UI_ROOT");
         }
 
         private static string FindYucRoot()

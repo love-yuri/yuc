@@ -4,6 +4,11 @@ namespace Yuc;
 
 /// <summary>从 CMakeLists.txt 与依赖目录发现应用项目及框架源码位置。</summary>
 public static class ProjectLayout {
+    /** 本机共享的框架工作区。Windows 已打开的终端也能读取新设置的用户变量。 */
+    public static string? SharedFrameworkRoot =>
+        Environment.GetEnvironmentVariable("YURI_UI_ROOT") ??
+        (OperatingSystem.IsWindows() ? Environment.GetEnvironmentVariable("YURI_UI_ROOT", EnvironmentVariableTarget.User) : null);
+
     private static readonly Regex FrameworkDirPattern = new(
         @"set\s*\(\s*YURI_SOURCE_DIR\s+""([^""]*)""\s*\)",
         RegexOptions.Compiled | RegexOptions.CultureInvariant

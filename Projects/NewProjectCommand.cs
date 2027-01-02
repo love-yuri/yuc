@@ -8,7 +8,7 @@ namespace Yuc.Projects;
 
 /// <summary>yuc create：复制或克隆框架、生成项目配置。</summary>
 public static class NewProjectCommand {
-    public const string DefaultRepo = "https://github.com/love-yuri/pixel-journey.git";
+    public const string DefaultRepo = "https://github.com/love-yuri/yuri-ui.git";
 
     public static async Task<int> RunAsync(
         ParsedArgs args,
@@ -103,6 +103,18 @@ public static class NewProjectCommand {
                 repoOption = dirValue;
             }
 
+            args.Options.TryGetValue("ref", out string? explicitRef);
+            bool hasExplicitRef = !string.IsNullOrWhiteSpace(explicitRef);
+            if (repoOption is null && !hasExplicitRef &&
+                ProjectLayout.SharedFrameworkRoot is { } shared && !string.IsNullOrWhiteSpace(shared)) {
+                if (!Path.IsPathFullyQualified(shared) || !Directory.Exists(shared)) {
+                    stderr.WriteLine($"YURI_UI_ROOT 必须指向现有的绝对目录：{shared}");
+                    stderr.WriteLine("恢复建议：修正或清除 YURI_UI_ROOT，或使用 --repo 指定框架来源");
+                    return 1;
+                }
+                repoOption = shared;
+            }
+
             string repoUrl = repoOption ?? DefaultRepo;
             string? localRepoPath = null;
             if (repoOption is not null) {
@@ -112,8 +124,6 @@ public static class NewProjectCommand {
                 }
             }
 
-            args.Options.TryGetValue("ref", out string? explicitRef);
-            bool hasExplicitRef = !string.IsNullOrWhiteSpace(explicitRef);
             string? requestedRef = hasExplicitRef ? explicitRef!.Trim() : ResolveCompanionRef();
             // 指定本地框架目录且未显式指定 ref 时默认创建目录链接，显式 --copy 才复制工作区。
             bool useWorkingTree = localRepoPath is not null && !hasExplicitRef;

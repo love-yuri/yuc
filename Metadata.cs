@@ -145,11 +145,16 @@ public static class MetadataLoader {
             candidates.Add(Path.Combine(cwdDir.FullName, "metadata", "yuri-ui.json"));
         }
 
+        if (ProjectLayout.SharedFrameworkRoot is { } shared && Path.IsPathFullyQualified(shared)) {
+            candidates.Add(Path.Combine(shared, "metadata", "yuri-ui.json"));
+        }
+
         string exeDir = AppContext.BaseDirectory;
         var dir = new DirectoryInfo(exeDir);
         for (var i = 0; i < 6 && dir is not null; i++, dir = dir.Parent) {
             candidates.Add(Path.Combine(dir.FullName, "metadata", "yuri-ui.json"));
             // 开发布局：yuc 工程与框架仓库并排放在同一父目录
+            candidates.Add(Path.Combine(dir.FullName, "yuri-ui", "metadata", "yuri-ui.json"));
             candidates.Add(Path.Combine(dir.FullName, "pixel-journey", "metadata", "yuri-ui.json"));
             candidates.Add(Path.Combine(dir.FullName, "pixel-journey-main", "metadata", "yuri-ui.json"));
         }

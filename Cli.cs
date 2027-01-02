@@ -95,6 +95,7 @@ public static class Cli {
                  watch       监听源文件变化并增量重建；--preview 时连接或启动 yuri-ui-preview
                  snapshot    无窗口离屏渲染组件快照，按状态与时间调试样式/交互/关键帧，无需打开窗口模拟点击
                  create      从框架仓库或本地工作目录创建可构建的新项目（本地 --repo 目录默认创建目录链接，--copy 显式复制工作区）
+                             未指定 --repo、--framework-dir 或 --ref 时，优先链接 YURI_UI_ROOT 指定的框架目录
                """;
     }
 
