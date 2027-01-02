@@ -2687,14 +2687,41 @@ public static class CppGenerator {
             string keyCpp = CppType(list.Key.Type);
             string keyBody = EmitValue(list.Key, rowCtx);
             string keyLambda = $"[=]({itemParam}) -> {keyCpp} {{ return {keyBody}; }}";
+            // 整行作为唯一原生记录 prop 交给 Vue 子组件时，允许同键更新而不重建。
+            // 其他行表达式、事件和虚拟列表仍然使用按值快照，避免闭包捕获过期数据。
+            var row = list.Body;
+            bool bindItem = !list.ItemHeight.HasValue && list.IndexName is null &&
+                list.ItemType.Source == "cpp" && list.ItemType.Kind == TypeKind.Object &&
+                row.Component is { Factory: null } && row.ComponentKey is null && row.Show is null &&
+                row.ComponentProps is { Count: 1 } props &&
+                props.Values.First().Expr is LocalExpr local && local.Name == list.ItemName &&
+                row.ComponentEvents is not { Count: > 0 } && row.Events.Count == 0 &&
+                row.Attrs.Count == 0 && row.Children.Count == 0 && row.ContextMenu is null && row.Popup is null;
+            if (bindItem) itemParam = $"yuri::ui::Expression<const {itemCpp} &> {itemName}";
             string body = EmitNode(list.Body, rowCtx);
             string itemLambda = body.Contains('\n')
                 ? $"[=]({itemParam}) {{\n  return {IndentTail(body, 1)};\n}}"
                 : $"[=]({itemParam}) {{ return {body}; }}";
-            var lines = new List<string> { $"yuri::ui::dsl::ForEach({sourceCode})" };
+            bool lazy = list.ItemHeight.HasValue;
+            var builder = lazy ? "LazyColumn" : "ForEach";
+            var lines = new List<string> { $"yuri::ui::dsl::{builder}({sourceCode})" };
+            if (lazy) {
+                AddChainPart(lines, 1, $"item_height({FormatFloat(list.ItemHeight!.Value)})");
+                AddChainPart(lines, 1, $"overscan({list.Overscan})");
+                if (list.Prefetch > 0) AddChainPart(lines, 1, $"prefetch({list.Prefetch})");
+                if (node.Events.TryGetValue("reach-end", out var reach)) {
+                    AddChainPart(lines, 1, $"on_reach_end({Lambda("", EmitEffect(reach, ctx))})");
+                }
+            }
             AddChainPart(lines, 1, CallWithArg("key", keyLambda));
-            AddChainPart(lines, 1, CallWithArg("item", itemLambda));
-            AddChainPart(lines, 1, "flex(0.0f)");
+            AddChainPart(lines, 1, CallWithArg(bindItem ? "bind_item" : "item", itemLambda));
+            if (!lazy) {
+                AddChainPart(lines, 1, "flex(0.0f)");
+            } else {
+                var attrs = new List<string>();
+                AppendCommonAttrs(attrs, node, ctx);
+                foreach (string part in attrs) AddChainPart(lines, 1, part);
+            }
             return string.Join("\n", lines);
         }
     }

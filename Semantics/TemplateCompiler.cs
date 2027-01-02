@@ -549,6 +549,43 @@ public sealed class TemplateCompiler {
             return node;
         }
 
+        if (role == "lazy" && elementMeta.Native is { } lazy) {
+            ApplyCommonAttrs(node, lazy, parsed);
+            foreach (var ev in parsed.Events) ValidateNativeEvent(node, lazy, ev);
+            CompileContainerChildren(el, scope, node);
+            if (node.Children.Count != 1 || node.Children[0].List is not { } rows) {
+                _host.Report(locStart, locEnd, "LazyColumn 需要唯一一个带 v-for 和 :key 的直接子节点");
+                return node;
+            }
+            if (!node.Attrs.TryGetValue("item-height", out var size) ||
+                size.Static is not double height || height <= 0 || !double.IsFinite(height)) {
+                _host.Report(locStart, locEnd, "LazyColumn 需要正数常量 item-height");
+                return node;
+            }
+            rows.ItemHeight = height;
+            // 虚拟列表只报告视口的期望高度，未指定高度时默认占用剩余空间。
+            if (!node.Attrs.ContainsKey("flex") && !node.Attrs.ContainsKey("height") &&
+                node.Style.Base.Height is null && !node.Style.Dynamic.ContainsKey("height")) {
+                node.Style.Base.Flex ??= 1;
+            }
+            int RowCount(string name, int fallback)
+            {
+                if (!node.Attrs.TryGetValue(name, out var count)) return fallback;
+                if (count.Static is double value && value >= 0 && value <= int.MaxValue && double.IsInteger(value)) {
+                    return (int)value;
+                }
+                _host.Report(locStart, locEnd, $"{name} 必须是非负整数常量");
+                return fallback;
+            }
+
+            rows.Overscan = RowCount("overscan", rows.Overscan);
+            rows.Prefetch = RowCount("prefetch", 0);
+            node.Kind = "list";
+            node.List = rows;
+            node.Children.Clear();
+            return node;
+        }
+
         if (role == "slider") {
             if (elementMeta.Native is null) {
                 _host.Report(locStart, locEnd, $"<{tag}> 缺少原生控件元数据");

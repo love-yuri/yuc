@@ -535,6 +535,9 @@ public static class IrJson {
 
         if (node.List is not null) {
             obj["list"] = new JsonObject {
+                ["itemHeight"] = node.List.ItemHeight,
+                ["overscan"] = node.List.Overscan,
+                ["prefetch"] = node.List.Prefetch,
                 ["source"] = SerializeExpr(node.List.Source),
                 ["itemName"] = node.List.ItemName,
                 ["indexName"] = node.List.IndexName,

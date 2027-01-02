@@ -560,6 +560,9 @@ public sealed class BranchData {
 }
 
 public sealed class ListData {
+    public double? ItemHeight;
+    public int Overscan = 3;
+    public int Prefetch;
     public IrNode Body = null!;
     public string ItemName = "";
     public string? IndexName;

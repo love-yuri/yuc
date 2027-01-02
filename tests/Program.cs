@@ -637,6 +637,153 @@ public static class Program
                 }
                 finally { Cleanup(app); }
             });
+            await Test("import type 记录型 props 只保存一份，禁止不同原生类型互传", async () =>
+            {
+                var app = TempDir();
+                try
+                {
+                    WriteFile(app, "src/catalog.cppm", """
+                        export module catalog;
+                        export namespace lib {
+                          struct Entry { std::string itemKey; std::string title; };
+                          struct Other { std::string itemKey; std::string title; };
+                          const yuri::ui::Property<std::vector<Entry>> &entries();
+                        }
+                        """);
+                    var row = WriteFile(app, "src/row.vue", """
+                        <script setup lang="ts">
+                        import type { Entry as Item } from '@app/catalog'
+                        const props = defineProps<{ item: Item }>()
+                        </script>
+                        <template><Label>{{ props.item.title }}</Label></template>
+                        """);
+                    WriteFile(app, "src/app.vue", """
+                        <script setup lang="ts">
+                        import { entries } from '@app/catalog'
+                        import Row from './row.vue'
+                        </script>
+                        <template>
+                          <VBox>
+                            <Row v-for="entry in entries" :key="entry.itemKey" :item="entry" />
+                            <LazyColumn item-height="50">
+                              <Row v-for="entry in entries" :key="entry.itemKey" :item="entry" />
+                            </LazyColumn>
+                          </VBox>
+                        </template>
+                        """);
+                    string[] args = ["build", "src/app.vue", "--root", "src"];
+                    var first = await Run(args, app);
+                    Require(first.Code == 0, first.Stderr);
+                    var dir = Path.Combine(app, "generated", "cppm");
+                    var parent = File.ReadAllText(Path.Combine(dir, "app.cppm"));
+                    var child = File.ReadAllText(Path.Combine(dir, "row.cppm"));
+                    Require(parent.Contains(".bind_item(") && parent.Contains(".item(") &&
+                            parent.Contains("Expression<const lib::Entry &> entry") &&
+                            parent.Contains("record_expression<lib::Entry>(entry)") &&
+                            parent.Contains(".flex(1.0f)"), parent);
+                    Require(child.Contains("import catalog;") && child.Contains("Expression<const lib::Entry &>") &&
+                            child.Contains("value.title") && !child.Contains("struct Entry"), child);
+                    var original = File.ReadAllText(row);
+                    File.WriteAllText(row, original.Replace("import type { Entry", "import { type Entry"));
+                    var mixed = await Run(args, app);
+                    Require(mixed.Code == 0, mixed.Stderr);
+                    File.WriteAllText(row, original.Replace("Entry as", "Other as"));
+                    var bad = await Run(args, app);
+                    Require(bad.Code != 0 && bad.Stderr.Contains("Other"), bad.Stderr);
+                }
+                finally { Cleanup(app); }
+            });
+            await Test("原生属性、类型化工厂与 LazyColumn 直接桥接 C++，CSS 传递依赖使缓存失效", async () =>
+            {
+                var app = TempDir();
+                try
+                {
+                    WriteFile(app, "src/catalog.cppm", """
+                        export module catalog;
+                        export namespace lib {
+                          struct Entry { std::string itemKey; std::string title; };
+                          const yuri::ui::Property<std::vector<Entry>> &entries();
+                          yuri::ui::Property<bool> &active();
+                          void more();
+                          void select(std::string key);
+                          yuri::ui::dsl::Create Cover(yuri::ui::Expression<std::string> src, std::function<void()> onClick);
+                          yuri::ui::dsl::Create Frame(std::function<void()> onPress, yuri::ui::dsl::Create content);
+                        }
+                        """);
+                    var sheet = WriteFile(app, "src/css/text.css", ".title { font-size: 18px; }");
+                    WriteFile(app, "src/shared.css", "@import './css/text.css';");
+                    WriteFile(app, "src/row.css", ".row { gap: 2px; } .selected { color: #bb6688; }");
+                    WriteFile(app, "src/app.vue", """
+                        <script setup lang="ts">
+                        import './shared.css'
+                        import { entries, Frame, Cover, active, more, select } from '@app/catalog'
+                        function flip(): void { active.value = !active.value }
+                        </script>
+                        <template>
+                          <LazyColumn item-height="60" overscan="4" prefetch="12" @reach-end="more()">
+                            <HBox v-for="entry in entries" :key="entry.itemKey" class="row" @click="select(entry.itemKey)">
+                              <Frame @press="select(entry.itemKey)">
+                                <Cover :key="active" :src="entry.itemKey" @click="flip" />
+                              </Frame>
+                              <Label class="title pointer-events-none" :title="entry.title" :class="{ selected: active }">{{ entry.title }}</Label>
+                            </HBox>
+                          </LazyColumn>
+                        </template>
+                        <style scoped src="./row.css" />
+                        """);
+                    string[] args = ["build", "src/app.vue", "--root", "src"];
+                    var first = await Run(args, app);
+                    Require(first.Code == 0, first.Stderr);
+                    var output = Path.Combine(app, "generated", "cppm", "app.cppm");
+                    var code = File.ReadAllText(output);
+                    Require(code.Contains("LazyColumn(lib::entries().expression())") && code.Contains("lib::Cover(") && code.Contains("dsl::Keyed(") &&
+                        code.Contains("const lib::Entry &") && code.Contains(".itemKey") && code.Contains(".on_reach_end(") &&
+                        code.Contains(".overscan(4)") && code.Contains(".prefetch(12)") &&
+                        !code.Contains("self->lib::") && code.Contains("HitTestMode::Ignore") && code.Contains(".tooltip(") &&
+                        code.Contains("dynamic_value<std::optional<yuri::graphics::Color>>(std::nullopt"), code);
+                    var types = File.ReadAllText(Path.Combine(app, "generated", "types", "app-catalog.d.ts"));
+                    Require(types.Contains("ReadonlyRef<Array<Entry>>") && types.Contains("onClick?: () => void") &&
+                        types.Contains("Ref<boolean>") && types.Contains("default: () => any") &&
+                        !types.Contains("content?: () => void"), types);
+                    Require(code.Contains("lib::Frame(") && code.Contains("mount_into(slot_parent,"), code);
+                    var badSlot = WriteFile(app, "src/bad-slot.vue", """
+                        <script setup lang="ts">
+                        import { Frame } from '@app/catalog'
+                        </script>
+                        <template><Frame><HBox/><VBox/></Frame></template>
+                        """);
+                    var slot = await Run(["check", badSlot], app);
+                    Require(slot.Code != 0 && slot.Stderr.Contains("INVALID_NATIVE_SLOT"), slot.Stderr);
+                    var irPath = Path.Combine(app, "list.json");
+                    var irResult = await Run(["ir", "src/app.vue", "--root", "src", "--out", irPath], app);
+                    Require(irResult.Code == 0, irResult.Stderr);
+                    var irRoot = JsonNode.Parse(File.ReadAllText(irPath))!["blocks"]!.AsObject().Single().Value!["root"]!;
+                    Require(irRoot["list"]!["prefetch"]!.GetValue<int>() == 12 &&
+                            irRoot["list"]!["overscan"]!.GetValue<int>() == 4, irRoot.ToJsonString());
+                    foreach (string bad in new[] { "-1", "1.5", "2147483648" })
+                    {
+                        var invalid = WriteFile(app, "src/invalid.vue", $$"""
+                            <script setup lang="ts">
+                            import { entries, more } from '@app/catalog'
+                            </script>
+                            <template>
+                              <LazyColumn item-height="60" prefetch="{{bad}}" @reach-end="more()">
+                                <Label v-for="row in entries" :key="row.itemKey">标题</Label>
+                              </LazyColumn>
+                            </template>
+                            """);
+                        var invalidResult = await Run(["check", invalid], app);
+                        Require(invalidResult.Code != 0 && invalidResult.Stderr.Contains("prefetch 必须是非负整数常量"), invalidResult.Stderr);
+                    }
+                    File.WriteAllText(sheet, ".title { font-size: 24px; }");
+                    var edited = await Run(args, app);
+                    Require(edited.Code == 0 && code != File.ReadAllText(output), edited.Stderr + edited.Stdout);
+                    File.WriteAllText(sheet, "@import '../shared.css';");
+                    var cycle = await Run(args, app);
+                    Require(cycle.Code != 0 && cycle.Stderr.Contains("循环导入") && cycle.Stderr.Contains("text.css"), cycle.Stderr);
+                }
+                finally { Cleanup(app); }
+            });
             await Test("build 使用真实模块名与命名空间，只重建引用已变更签名的视图", async () =>
             {
                 var app = TempDir();

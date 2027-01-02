@@ -118,6 +118,7 @@ import './shared.css'
 
 - `@media (prefers-color-scheme: light)` 和 `dark` 读取 `ui::theme::set_theme` 设置的当前主题。用 `light_theme()`、`dark_theme()` 构造，定制主题也可以显式指定 `Theme::dark`。媒体查询内支持单类选择器的 `color`、`background` 和 `background-color` 颜色声明。Tailwind 的 `dark:text-*`、`dark:bg-*` 支持颜色值。
 - 编译时会记录间接导入的 CSS 文件。`yuc build`、`watch` 和 CMake 增量构建能追踪它们，运行时无需解析 CSS。导入环会定位到发生循环的文件。
+- `Layers` 按声明顺序叠放子控件，`pointer-events-none` 可用于装饰层。`title` 可提供悬停说明。`LazyColumn` 要求一个带 `v-for` 和稳定 `:key` 的直接子节点，`item-height` 为正数常量，`overscan` 为视口两侧额外挂载的行数。`prefetch` 是触发 `@reach-end` 的剩余行数，默认 0。两者均为非负整数常量。预取按视口和滚轮目标位置中较靠后的一处判断，不增加控件数量。短页追加后仍在阈值内时会继续请求，数据源负责检查是否正在加载、是否还有下一页。未指定高度或 `flex` 时默认占用剩余空间。
 
 ### 原生属性、组件和记录类型
 
@@ -143,6 +144,20 @@ export namespace catalog {
 ```
 
 ```vue
+<!-- src/app.vue -->
+<script setup lang="ts">
+import { entries, more } from '@app/catalog'
+import Row from './row.vue'
+</script>
+
+<template>
+  <LazyColumn item-height="60" overscan="3" prefetch="12" @reach-end="more()">
+    <Row v-for="item in entries" :key="item.id" :item="item" />
+  </LazyColumn>
+</template>
+```
+
+```vue
 <!-- src/row.vue -->
 <script setup lang="ts">
 import { type Entry, Cover, select } from '@app/catalog'
@@ -160,6 +175,8 @@ const props = defineProps<{ item: Entry }>()
 ```
 
 `import type { Entry as RowData }` 也可用。记录型 props 通过只读表达式传入，固定行只在挂载时保存一份参数快照。记录字段支持普通字符串、数值和布尔值。可直接导入首字母大写、返回 `ui::dsl::Create` 的原生工厂。输入依次为 `Expression<std::string>`、`Expression<bool>` 或 `Expression<double>` 的任意组合，尾部 `std::function<void()> onXxx` 对应无参事件 `@xxx`。独立预览器不会装载应用的任意 C++ 实现。包含自定义绘制工厂的页面请在编译后的应用中验证。
+
+普通列表中，若 Vue 子组件只接收整行原生记录作为 prop，且行本身没有额外的索引、事件或条件，`<Row v-for="entry in entries" :key="entry.id" :item="entry" />` 会按主键复用实例。内容变化通过只读表达式通知组件，排序时控件状态跟随主键。`LazyColumn` 仍只保留可视范围和 overscan 内的快照。
 
 原生工厂最后还可以声明一个 `ui::dsl::Create content` 参数。示例签名为 `ui::dsl::Create LyricsSurface(std::function<void()> onToggle, ui::dsl::Create content)`。此时模板提供一个默认插槽根节点，由工厂在原生宿主中挂载。`yuc types` 也会声明组件的默认插槽和事件。
 
