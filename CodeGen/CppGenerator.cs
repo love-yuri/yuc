@@ -1550,7 +1550,9 @@ public static class CppGenerator {
 
         private string EmitNode(IrNode node, GenCtx ctx)
         {
-            if (IsRichStyle(node)) {
+            node.Events.TryGetValue("click", out var click);
+            bool clickable = node.Kind == "container" && click is not null;
+            if (node.Kind != "list" && (clickable || IsRichStyle(node))) {
                 string inner = node.Kind switch {
                     "container" => EmitContainer(node, ctx, true),
                     "label" => EmitLabel(node, ctx, true),
@@ -1575,6 +1577,10 @@ public static class CppGenerator {
                 };
                 richLines.AddRange(IndentAll(styleExpr + ",", 2).Split('\n'));
                 richLines.AddRange(IndentAll(inner, 2).Split('\n'));
+                if (clickable) {
+                    richLines[^1] += ",";
+                    richLines.Add(IndentAll(Lambda("", EmitEffect(click!, ctx)), 2));
+                }
                 richLines.Add("  )");
                 richLines.Add(")");
                 foreach (string part in wrapperParts) {
@@ -1599,6 +1605,7 @@ public static class CppGenerator {
         private string AttrCall(string method, AttrBinding attr, GenCtx ctx, string kind = "number")
         {
             if (attr.HasStatic) {
+                if (kind == "string") return $"{method}({CppString(StringValue(attr.Static))})";
                 if (kind == "bool") {
                     return $"{method}({(ToBool(attr.Static) ? "true" : "false")})";
                 }
@@ -1612,7 +1619,7 @@ public static class CppGenerator {
                     return $"{method}({tpl.Code})";
                 }
 
-                if (kind == "bool") {
+                if (kind is "bool" or "string") {
                     return $"{method}({tpl.Code})";
                 }
 
@@ -1672,6 +1679,10 @@ public static class CppGenerator {
         {
             var style = node.Style;
             var baseStyle = style.Base;
+            if (baseStyle.PointerEvents is not null) {
+                string mode = baseStyle.PointerEvents == "none" ? "Ignore" : "Normal";
+                parts.Add($"hit_test(yuri::ui::HitTestMode::{mode})");
+            }
             if (baseStyle.Margin is not null) {
                 double[] m = baseStyle.Margin;
                 parts.Add(
@@ -1752,6 +1763,7 @@ public static class CppGenerator {
                 ("min-height", "min_height", "number"),
                 ("max-height", "max_height", "number"),
                 ("flex", "flex", "number"),
+                ("title", "tooltip", "string"),
                 ("enabled", "enabled", "bool")
             };
 
@@ -1851,6 +1863,12 @@ public static class CppGenerator {
 
         private string EmitContainer(IrNode node, GenCtx ctx, bool rich)
         {
+            if (node.SourceTag == "Layers") {
+                var layout = new List<string>();
+                if (!rich) AppendCommonAttrs(layout, node, ctx);
+                return FormatBuilder("yuri::ui::dsl::Layers()", layout, EmitChildren(node.Children, ctx));
+            }
+
             if (node.Scroll is not null) {
                 var viewport = new List<string>();
                 if (node.Scroll != "y") {
@@ -2166,7 +2184,10 @@ public static class CppGenerator {
                 parts.Add($"letter_spacing({FormatFloat(style.Base.LetterSpacing.Value)})");
             }
 
-            if (rich &&
+            if (style.Base.TextAlign is { } alignment) {
+                string side = alignment switch { "left" => "CenterLeft", "right" => "CenterRight", _ => "Center" };
+                parts.Add($"content_align(yuri::ui::layout::Alignment::{side})");
+            } else if (rich &&
                 (style.Base.JustifyContent == "center" || style.Base.AlignItems == "center")) {
                 parts.Add("content_align(yuri::ui::layout::Alignment::Center)");
             }

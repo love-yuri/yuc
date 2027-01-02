@@ -35,7 +35,7 @@ public sealed class ScopedStyleSheet {
 
 public static class Styles {
     private static readonly string[] TailwindCategoryOrder = [
-        "display", "direction", "alignItems", "justifyContent", "flex", "gap", "padding",
+        "display", "direction", "alignItems", "justifyContent", "pointerEvents", "textAlign", "flex", "gap", "padding",
         "margin", "width", "height", "radius", "fontSize", "fontWeight", "color", "background"
     ];
 
@@ -1781,6 +1781,11 @@ public static class Styles {
             case "items-start": return new Dictionary<string, object?> { ["alignItems"] = "flex-start" };
             case "items-end": return new Dictionary<string, object?> { ["alignItems"] = "flex-end" };
             case "items-stretch": return new Dictionary<string, object?> { ["alignItems"] = "stretch" };
+            case "pointer-events-none" or "pointer-events-auto":
+                return new Dictionary<string, object?> { ["pointerEvents"] = className[15..] };
+            case "text-center": return new Dictionary<string, object?> { ["textAlign"] = "center" };
+            case "text-left": return new Dictionary<string, object?> { ["textAlign"] = "left" };
+            case "text-right": return new Dictionary<string, object?> { ["textAlign"] = "right" };
             case "justify-center": return new Dictionary<string, object?> { ["justifyContent"] = "center" };
             case "justify-start": return new Dictionary<string, object?> { ["justifyContent"] = "flex-start" };
             case "justify-end": return new Dictionary<string, object?> { ["justifyContent"] = "flex-end" };
@@ -2439,6 +2444,8 @@ public static class Styles {
             case "display": style.Display = value.ToString(); break;
             case "direction": style.Direction = value.ToString(); break;
             case "alignItems": style.AlignItems = value.ToString(); break;
+            case "pointerEvents": style.PointerEvents = value.ToString(); break;
+            case "textAlign": style.TextAlign = value.ToString(); break;
             case "justifyContent": style.JustifyContent = value.ToString(); break;
             case "flex": style.Flex = ToDouble(value); break;
             case "position": style.Position = value.ToString(); break;

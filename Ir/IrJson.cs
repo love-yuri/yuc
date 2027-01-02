@@ -758,6 +758,8 @@ public static class IrJson {
             obj["alignItems"] = values.AlignItems;
         }
 
+        if (values.PointerEvents is not null) obj["pointerEvents"] = values.PointerEvents;
+        if (values.TextAlign is not null) obj["textAlign"] = values.TextAlign;
         if (values.JustifyContent is not null) {
             obj["justifyContent"] = values.JustifyContent;
         }

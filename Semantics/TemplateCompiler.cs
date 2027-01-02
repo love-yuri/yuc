@@ -88,6 +88,7 @@ public sealed class TemplateHost {
 
 public sealed class TemplateCompiler {
     private static readonly Dictionary<string, TsType> CommonPropTypes = new() {
+        ["title"] = TsType.String(),
         ["width"] = TsType.Number(),
         ["height"] = TsType.Number(),
         ["min-width"] = TsType.Number(),
@@ -384,7 +385,7 @@ public sealed class TemplateCompiler {
             );
         }
 
-        string[] unsupportedDynamic = ["direction", "alignItems", "justifyContent", "overflow", "overflowX", "overflowY"];
+        string[] unsupportedDynamic = ["direction", "alignItems", "justifyContent", "textAlign", "overflow", "overflowX", "overflowY"];
         foreach (string key in unsupportedDynamic) {
             if (style.Dynamic.TryGetValue(key, out var rules) && rules.Count > 0) {
                 _host.Report(
@@ -471,7 +472,11 @@ public sealed class TemplateCompiler {
             node.Direction = direction ?? "column";
             node.NeedsBorder = ShouldUseBorder(style);
             ApplyCommonAttrs(node, elementMeta.Native, parsed);
-            ReportUnexpectedEvents(node, elementMeta.Native, parsed);
+            foreach (var ev in parsed.Events) {
+                if (ev.Name == "click") node.Events[ev.Name] = ev.Expr;
+                else _host.Report(_host.TemplateStart + ev.Prop.Start, _host.TemplateStart + ev.Prop.End,
+                    $"<{tag}> 不支持事件 @{ev.Name}", "容器支持 @click", "UNKNOWN_EVENT");
+            }
             CompileContainerChildren(el, scope, node);
             ApplyChildAlignment(node, style);
             return node;

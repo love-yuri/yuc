@@ -416,6 +416,8 @@ public sealed class StyleValues {
     public string? FontWeight;
     public double? Gap;
     public double? Height;
+    public string? PointerEvents;
+    public string? TextAlign;
     public string? JustifyContent;
     public double[]? Margin;
     public double? MaxHeight;
@@ -471,6 +473,8 @@ public sealed class StyleValues {
             Display = Display,
             Direction = Direction,
             AlignItems = AlignItems,
+            PointerEvents = PointerEvents,
+            TextAlign = TextAlign,
             JustifyContent = JustifyContent,
             Flex = Flex,
             FontWeight = FontWeight,
